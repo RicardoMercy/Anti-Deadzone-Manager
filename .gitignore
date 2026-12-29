@@ -1,0 +1,10 @@
+target/
+**/*.pdb
+**/*.obj
+**/*.lib
+**/*.exp
+*.log
+*.tmp
+data/
+dist/
+dlls/

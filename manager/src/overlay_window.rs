@@ -1,0 +1,2443 @@
+use crate::bindings::ControllerBindings;
+use crate::core::{data_dir, AntiDeadzoneSettings, GameEntry};
+use crate::gfx::{theme, Canvas, HAlign, IconKind, RectF, Rgb};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::PathBuf;
+use windows_sys::Win32::Graphics::Dwm::{DwmFlush, DwmSetWindowAttribute};
+use windows_sys::Win32::Graphics::Gdi::{
+    BitBlt, CreateFontW, CreateSolidBrush, DeleteObject, GdiFlush, GetDC, GetMonitorInfoW,
+    MonitorFromPoint, MonitorFromWindow, ReleaseDC, ValidateRect, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, SRCCOPY,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetCursorPos, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, SendMessageW,
+    SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE,
+    HWND_TOPMOST, LWA_ALPHA, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SW_HIDE, SW_SHOW, WM_SETFONT,
+};
+use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
+
+const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+const DWMWA_BORDER_COLOR: u32 = 34;
+const DWMWCP_ROUND: i32 = 2;
+
+const SLIDE_OFFSET: i32 = 18;
+const TARGET_ALPHA: f64 = 1.0;
+const OVERLAY_BASE_SCALE: f32 = 1.10;
+
+#[derive(Serialize, Deserialize)]
+struct SavedPos {
+    #[serde(rename = "X")]
+    x: i32,
+    #[serde(rename = "Y")]
+    y: i32,
+}
+
+pub enum OverlayAction {
+    None,
+    SettingsChanged(AntiDeadzoneSettings),
+    MoveModeChanged(bool),
+    HdrNitsChanged(f32),
+    ScaleChanged(f32),
+}
+
+pub struct OverlayState {
+    pub hwnd: HWND,
+    pub edit_hwnd: HWND,
+    pub edit_brush: *mut std::ffi::c_void,
+    pub edit_font: *mut std::ffi::c_void,
+    edit_dpi: u32,
+    edit_font_scale: f32,
+    dpi_scale: f32,
+    pub user_scale: f32,
+    pub scale: f32,
+    pub width: i32,
+    pub height: i32,
+    pub visible: bool,
+    pub anim_active: bool,
+    pub anim_gen: u64,
+    anim_opening: bool,
+    last_anim_y: i32,
+    pending_resize: bool,
+    pub(crate) has_saved_pos: bool,
+    pub target_x: i32,
+    pub target_y: i32,
+
+    pub game: Option<GameEntry>,
+    pub settings: AntiDeadzoneSettings,
+    pub focus_index: i32, // -1 none, 0..3 sliders, 4 move, 5 resize, 6 hdr nits, 8 undo reset
+    pub move_mode: bool,
+    pub mouse_enabled: bool, // false for in-game overlay (controller-only + click-through)
+    pub hdr_nits: f32,
+
+    hover_slider: i32,
+    drag_slider: i32,
+    hover_btn: i32, // 4 move, 5 resize, 6 hdr nits, 8 undo reset
+    pub tracking_mouse: bool,
+    focused_by_mouse: bool,
+    last_mouse_pos: (i32, i32),
+    dragging_win: bool,
+    drag_start: POINT,
+    editing_val_idx: i32, // -1 none, 0..3 inline edit box
+    hdr: Option<crate::hdr_overlay::HdrPresenter>,
+    reset_backup: Option<AntiDeadzoneSettings>,
+}
+
+pub(crate) fn step_hdr_nits(cur: f32, delta: f32, wrap_at_max: bool) -> f32 {
+    if wrap_at_max && delta > 0.0 && cur >= crate::core::MAX_HDR_NITS - 0.5 {
+        crate::core::MIN_HDR_NITS
+    } else {
+        (cur + delta)
+            .clamp(crate::core::MIN_HDR_NITS, crate::core::MAX_HDR_NITS)
+            .round()
+    }
+}
+
+pub(crate) fn step_overlay_scale(cur: f32, delta: f32, wrap_at_ends: bool) -> f32 {
+    if wrap_at_ends && delta > 0.0 && cur >= crate::core::MAX_OVERLAY_SCALE - 0.001 {
+        crate::core::MIN_OVERLAY_SCALE
+    } else if wrap_at_ends && delta < 0.0 && cur <= crate::core::MIN_OVERLAY_SCALE + 0.001 {
+        crate::core::MAX_OVERLAY_SCALE
+    } else {
+        crate::core::normalize_overlay_scale(cur + delta)
+    }
+}
+
+impl OverlayState {
+    pub fn new(dpi_scale: f32) -> Self {
+        #[cfg(not(test))]
+        let user_scale = crate::core::load_overlay_scale();
+        #[cfg(test)]
+        let user_scale = crate::core::DEFAULT_OVERLAY_SCALE;
+        let scale = dpi_scale * OVERLAY_BASE_SCALE * user_scale;
+        let p = |v: i32| ((v as f32) * scale).round() as i32;
+        Self {
+            hwnd: std::ptr::null_mut(),
+            edit_hwnd: std::ptr::null_mut(),
+            edit_brush: std::ptr::null_mut(),
+            edit_font: std::ptr::null_mut(),
+            edit_dpi: 0,
+            edit_font_scale: 0.0,
+            dpi_scale,
+            user_scale,
+            scale,
+            width: p(736),
+            height: p(186),
+            visible: false,
+            anim_active: false,
+            anim_gen: 0,
+            anim_opening: false,
+            last_anim_y: i32::MIN,
+            pending_resize: false,
+            has_saved_pos: false,
+            target_x: 0,
+            target_y: 0,
+            game: None,
+            settings: AntiDeadzoneSettings::default(),
+            focus_index: -1,
+            move_mode: false,
+            mouse_enabled: true,
+            hdr_nits: crate::core::load_hdr_nits(),
+            hover_slider: -1,
+            drag_slider: -1,
+            hover_btn: -1,
+            tracking_mouse: false,
+            focused_by_mouse: false,
+            last_mouse_pos: (-99999, -99999),
+            dragging_win: false,
+            drag_start: POINT { x: 0, y: 0 },
+            editing_val_idx: -1,
+            hdr: None,
+            reset_backup: None,
+        }
+    }
+
+    pub fn p(&self, v: i32) -> f32 {
+        ((v as f32) * self.scale).round()
+    }
+    pub fn pi(&self, v: i32) -> i32 {
+        ((v as f32) * self.scale).round() as i32
+    }
+    fn pt(&self, base_pt: f32) -> f32 {
+        base_pt * OVERLAY_BASE_SCALE * self.user_scale
+    }
+
+    pub fn is_inline_editing(&self) -> bool {
+        self.editing_val_idx >= 0
+    }
+
+    pub fn is_slider_enabled(&self, idx: usize) -> bool {
+        match idx {
+            1 => self.settings.left_anti_dz >= 0.05,
+            3 => self.settings.right_anti_dz >= 0.05,
+            _ => true,
+        }
+    }
+
+    pub fn has_nonzero_settings(&self) -> bool {
+        self.settings.left_anti_dz >= 0.05 || self.settings.right_anti_dz >= 0.05
+    }
+
+    pub fn can_undo(&self) -> bool {
+        self.reset_backup.is_some()
+    }
+
+    pub fn clear_undo(&mut self) {
+        self.reset_backup = None;
+        if self.hover_btn == 8 {
+            self.hover_btn = -1;
+        }
+        if self.focus_index == 8 {
+            self.focus_index = if self.focused_by_mouse { -1 } else { 0 };
+        }
+    }
+
+    pub fn undo(&mut self) -> OverlayAction {
+        let Some(prev) = self.reset_backup.take() else {
+            return OverlayAction::None;
+        };
+        self.settings = prev;
+        self.hide_inline_edit();
+        if self.hover_btn == 8 {
+            self.hover_btn = -1;
+        }
+        if self.focus_index == 8 {
+            self.focus_index = if self.focused_by_mouse { -1 } else { 0 };
+        }
+        self.sanitize_state();
+        self.invalidate();
+        OverlayAction::SettingsChanged(self.settings.clone())
+    }
+
+    fn sanitize_state(&mut self) {
+        if self.settings.left_anti_dz < 0.05 {
+            self.settings.left_buffer = 0.0;
+        }
+        if self.settings.right_anti_dz < 0.05 {
+            self.settings.right_buffer = 0.0;
+        }
+        if (self.focus_index == 1 && !self.is_slider_enabled(1))
+            || (self.focus_index == 3 && !self.is_slider_enabled(3))
+        {
+            self.focus_index -= 1;
+        }
+        if self.focus_index == 8 && !self.can_undo() {
+            self.focus_index = -1;
+        }
+        if self.focus_index == 6 && self.hdr.is_none() {
+            self.focus_index = 4;
+        }
+        if self.hover_btn == 8 && !self.can_undo() {
+            self.hover_btn = -1;
+        }
+    }
+
+    fn is_header_focus(idx: i32) -> bool {
+        matches!(idx, 4 | 5 | 6 | 8)
+    }
+
+    fn header_order(&self) -> Vec<i32> {
+        let mut order = Vec::with_capacity(4);
+        if self.can_undo() {
+            order.push(8);
+        }
+        if self.hdr.is_some() {
+            order.push(6);
+        }
+        order.push(5);
+        order.push(4);
+        order
+    }
+
+    /// True when the overlay is open and NOT actively animating closed.
+    pub fn is_open(&self) -> bool {
+        self.visible && !(self.anim_active && !self.anim_opening)
+    }
+
+    pub fn is_dragging(&self) -> bool {
+        self.drag_slider >= 0 || self.dragging_win
+    }
+
+    pub fn cancel_drag(&mut self) {
+        let mut changed = false;
+        if self.dragging_win {
+            self.dragging_win = false;
+            self.save_position();
+            changed = true;
+        }
+        if self.drag_slider >= 0 {
+            self.drag_slider = -1;
+            changed = true;
+        }
+        if changed {
+            self.invalidate();
+        }
+    }
+
+    /// Returns shared-memory block bitmask:
+    ///   0x00 = none (overlay closed or animating out)
+    ///   0x01 = block all including sticks (Move Mode)
+    ///   0x02 = block ALL buttons + triggers; keep ONLY Left & Right analog sticks live!
+    pub fn block_mode(&self) -> i32 {
+        if !self.is_open() {
+            0
+        } else if self.move_mode {
+            1
+        } else {
+            2
+        }
+    }
+
+    #[cfg(test)]
+    pub fn should_block_game_input(&self) -> bool {
+        self.is_open() && self.move_mode
+    }
+
+    fn pos_path() -> PathBuf {
+        data_dir().join("window.json")
+    }
+
+    pub fn init_dwm(&self) {
+        if self.hwnd.is_null() {
+            return;
+        }
+        unsafe {
+            let pref = DWMWCP_ROUND;
+            DwmSetWindowAttribute(
+                self.hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                &pref as *const _ as *const _,
+                4,
+            );
+        }
+        self.update_dwm_border();
+    }
+
+    pub fn update_dwm_border(&self) {
+        if self.hwnd.is_null() {
+            return;
+        }
+        unsafe {
+            let col = if self.move_mode {
+                theme::ACCENT.to_colorref()
+            } else {
+                theme::BORDER.to_colorref()
+            };
+            DwmSetWindowAttribute(
+                self.hwnd,
+                DWMWA_BORDER_COLOR,
+                &col as *const _ as *const _,
+                4,
+            );
+        }
+    }
+
+    pub fn load_pos_or_default(&mut self) {
+        if let Ok(text) = fs::read_to_string(Self::pos_path()) {
+            if let Ok(sp) = serde_json::from_str::<SavedPos>(text.trim_start_matches('\u{feff}')) {
+                let (cx, cy) = self.clamp_to_virtual(sp.x, sp.y);
+                self.target_x = cx;
+                self.target_y = cy;
+                self.has_saved_pos = true;
+                self.apply_pos(cx, cy);
+                return;
+            }
+        }
+        self.reset_position(false);
+    }
+
+    pub fn reset_position(&mut self, save: bool) {
+        self.reset_position_for_hwnd(std::ptr::null_mut(), save);
+    }
+
+    pub fn reset_position_for_hwnd(&mut self, game_hwnd: HWND, save: bool) {
+        unsafe {
+            let mon = if !self.mouse_enabled && !game_hwnd.is_null() {
+                MonitorFromWindow(game_hwnd, MONITOR_DEFAULTTONEAREST)
+            } else {
+                let mut pt = POINT { x: 0, y: 0 };
+                GetCursorPos(&mut pt);
+                MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST)
+            };
+            let mut mi: MONITORINFO = std::mem::zeroed();
+            mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            GetMonitorInfoW(mon, &mut mi);
+            let wa = mi.rcWork;
+            self.target_x = wa.left + ((wa.right - wa.left) - self.width) / 2;
+            self.target_y = wa.bottom - self.height - self.pi(24);
+            self.has_saved_pos = false;
+            self.apply_pos(self.target_x, self.target_y);
+            if save {
+                let _ = fs::remove_file(Self::pos_path());
+            }
+        }
+        if self.visible {
+            self.refresh_hdr_after_move();
+        }
+    }
+
+    fn refresh_hdr_after_move(&mut self) {
+        let was_hdr = self.hdr.is_some();
+        self.sync_hdr_mode();
+        let now_hdr = self.hdr.is_some();
+        if was_hdr != now_hdr {
+            if !self.anim_active {
+                if let Some(h) = &self.hdr {
+                    h.set_opacity(TARGET_ALPHA as f32);
+                } else {
+                    unsafe {
+                        SetLayeredWindowAttributes(
+                            self.hwnd,
+                            0,
+                            (TARGET_ALPHA * 255.0) as u8,
+                            LWA_ALPHA,
+                        );
+                    }
+                }
+            }
+            self.invalidate();
+        }
+    }
+
+    pub fn save_position(&mut self) {
+        if self.hwnd.is_null() {
+            return;
+        }
+        let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        unsafe {
+            GetWindowRect(self.hwnd, &mut r);
+        }
+        let (cx, cy) = self.clamp_to_virtual(r.left, r.top);
+        self.target_x = cx;
+        self.target_y = cy;
+        self.has_saved_pos = true;
+        if let Ok(json) = serde_json::to_string(&SavedPos { x: cx, y: cy }) {
+            let _ = crate::core::atomic_write(&Self::pos_path(), json.as_bytes());
+        }
+        if self.visible {
+            self.refresh_hdr_after_move();
+        }
+    }
+
+    fn clamp_to_virtual(&self, x: i32, y: i32) -> (i32, i32) {
+        unsafe {
+            let vl = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            let vt = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            let vr = vl + GetSystemMetrics(SM_CXVIRTUALSCREEN);
+            let vb = vt + GetSystemMetrics(SM_CYVIRTUALSCREEN);
+            let cx = x.clamp(vl, vl.max(vr - self.width));
+            let cy = y.clamp(vt, vt.max(vb - self.height));
+            (cx, cy)
+        }
+    }
+
+    fn apply_pos(&self, x: i32, y: i32) {
+        if !self.hwnd.is_null() {
+            unsafe {
+                SetWindowPos(
+                    self.hwnd,
+                    HWND_TOPMOST,
+                    x,
+                    y,
+                    self.width,
+                    self.height,
+                    SWP_NOACTIVATE,
+                );
+            }
+        }
+    }
+
+    fn max_hdr_dims(&self) -> (i32, i32) {
+        let max_s = self.dpi_scale * OVERLAY_BASE_SCALE * crate::core::MAX_OVERLAY_SCALE;
+        (
+            ((736.0 * max_s).ceil() as i32).max(self.width),
+            ((186.0 * max_s).ceil() as i32).max(self.height),
+        )
+    }
+
+    pub fn commit_pending_resize(&mut self, bindings: &ControllerBindings) {
+        if !self.pending_resize {
+            return;
+        }
+        self.pending_resize = false;
+        if self.hwnd.is_null() || !self.visible {
+            return;
+        }
+        unsafe {
+            // Use an unclipped screen DC so growing the window never clips against old HWND bounds.
+            let screen_dc = GetDC(std::ptr::null_mut());
+            if screen_dc.is_null() {
+                return;
+            }
+            if let Some(c) = Canvas::new(screen_dc, self.width, self.height) {
+                // Step A: render + stage into hidden GPU backbuffer while old frontbuffer stays intact.
+                self.draw_contents(&c, bindings);
+                let had_hdr = self.hdr.is_some();
+                let staged_hdr = if let Some(h) = self.hdr.as_mut() {
+                    h.stage_bgra(c.bits, self.width, self.height)
+                } else {
+                    false
+                };
+
+                // Step B: wait for fresh VSync start so the DMA upload is already done.
+                let _ = DwmFlush();
+
+                // Step C: ~40us atomic swap & resize.
+                let mut hdr_ok = false;
+                if staged_hdr {
+                    if let Some(h) = self.hdr.as_ref() {
+                        hdr_ok = h.flip_staged();
+                    }
+                }
+                if had_hdr && !hdr_ok {
+                    // Device lost during either stage_bgra or flip_staged: recreate HDR or fall back to SDR.
+                    self.hdr = None;
+                    self.sync_hdr_mode();
+                    if let Some(h2) = self.hdr.as_mut() {
+                        if !self.anim_active {
+                            h2.set_opacity(TARGET_ALPHA as f32);
+                        }
+                        hdr_ok = h2.present_bgra(c.bits, self.width, self.height);
+                    }
+                    if !hdr_ok {
+                        self.restore_sdr_layered();
+                    }
+                }
+                if hdr_ok {
+                    SetWindowPos(
+                        self.hwnd,
+                        HWND_TOPMOST,
+                        self.target_x,
+                        self.target_y,
+                        self.width,
+                        self.height,
+                        SWP_NOACTIVATE,
+                    );
+                } else {
+                    SetWindowPos(
+                        self.hwnd,
+                        HWND_TOPMOST,
+                        self.target_x,
+                        self.target_y,
+                        self.width,
+                        self.height,
+                        SWP_NOACTIVATE | 0x0008 /* SWP_NOREDRAW */,
+                    );
+                    // Acquire a fresh HWND DC after SetWindowPos so its clip region covers the new size.
+                    let hwnd_dc = GetDC(self.hwnd);
+                    if !hwnd_dc.is_null() {
+                        BitBlt(hwnd_dc, 0, 0, self.width, self.height, c.mem_dc, 0, 0, SRCCOPY);
+                        GdiFlush();
+                        ReleaseDC(self.hwnd, hwnd_dc);
+                    }
+                }
+            }
+            ReleaseDC(std::ptr::null_mut(), screen_dc);
+            ValidateRect(self.hwnd, std::ptr::null());
+        }
+    }
+
+    pub fn paint_now(&mut self, bindings: &ControllerBindings) {
+        if self.pending_resize {
+            self.commit_pending_resize(bindings);
+            return;
+        }
+        if self.hwnd.is_null() || !self.visible {
+            return;
+        }
+        unsafe {
+            let hdc = GetDC(self.hwnd);
+            if !hdc.is_null() {
+                self.on_paint(hdc, bindings);
+                GdiFlush();
+                ReleaseDC(self.hwnd, hdc);
+                ValidateRect(self.hwnd, std::ptr::null());
+            }
+        }
+    }
+
+    pub fn move_by(&mut self, dx: i32, dy: i32) {
+        if !self.visible {
+            return;
+        }
+        if self.anim_active {
+            self.anim_active = false;
+            self.anim_gen = self.anim_gen.wrapping_add(1);
+            if let Some(h) = &self.hdr {
+                h.set_opacity(TARGET_ALPHA as f32);
+            } else {
+                unsafe {
+                    SetLayeredWindowAttributes(self.hwnd, 0, (TARGET_ALPHA * 255.0) as u8, LWA_ALPHA);
+                }
+            }
+        }
+        let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        unsafe {
+            GetWindowRect(self.hwnd, &mut r);
+        }
+        let (cx, cy) = self.clamp_to_virtual(r.left + dx, r.top + dy);
+        self.target_x = cx;
+        self.target_y = cy;
+        self.has_saved_pos = true;
+        unsafe {
+            SetWindowPos(
+                self.hwnd,
+                std::ptr::null_mut(),
+                cx,
+                cy,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    pub fn is_hdr(&self) -> bool {
+        self.hdr.is_some()
+    }
+
+    pub fn set_hdr_nits(&mut self, nits: f32) -> bool {
+        let clamped = nits
+            .clamp(crate::core::MIN_HDR_NITS, crate::core::MAX_HDR_NITS)
+            .round();
+        let changed = (clamped - self.hdr_nits).abs() >= 0.01;
+        self.hdr_nits = clamped;
+        if let Some(h) = self.hdr.as_mut() {
+            h.set_nits(clamped);
+        }
+        if changed && self.visible {
+            self.invalidate();
+        }
+        changed
+    }
+
+    pub fn adjust_hdr_nits(&mut self, delta: f32, wrap_at_max: bool) -> OverlayAction {
+        if self.hdr.is_none() {
+            return OverlayAction::None;
+        }
+        let next = step_hdr_nits(self.hdr_nits, delta, wrap_at_max);
+        if !self.set_hdr_nits(next) {
+            return OverlayAction::None;
+        }
+        OverlayAction::HdrNitsChanged(next)
+    }
+
+    fn restore_sdr_layered(&mut self) {
+        crate::diagnostics::record("overlay", "hdr_fallback_sdr");
+        self.hdr = None;
+        if self.focus_index == 6 {
+            self.focus_index = 4;
+        }
+        if self.hwnd.is_null() {
+            return;
+        }
+        const WS_EX_LAYERED: isize = 0x0008_0000;
+        unsafe {
+            let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
+            if (ex & WS_EX_LAYERED) == 0 {
+                SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED);
+                SetWindowPos(
+                    self.hwnd,
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            if !self.anim_active {
+                SetLayeredWindowAttributes(
+                    self.hwnd,
+                    0,
+                    (TARGET_ALPHA * 255.0) as u8,
+                    LWA_ALPHA,
+                );
+            }
+        }
+    }
+
+    pub fn on_dpi_changed(&mut self, dpi: u32) {
+        let new_dpi_scale = (dpi as f32 / 96.0).max(1.0);
+        if (new_dpi_scale - self.dpi_scale).abs() < 0.001 {
+            return;
+        }
+        self.hide_inline_edit();
+        self.dpi_scale = new_dpi_scale;
+        self.scale = self.dpi_scale * OVERLAY_BASE_SCALE * self.user_scale;
+        self.width = self.pi(736);
+        self.height = self.pi(186);
+        let (cx, cy) = self.clamp_to_virtual(self.target_x, self.target_y);
+        self.target_x = cx;
+        self.target_y = cy;
+        self.ensure_edit_font(dpi);
+        if self.visible && !self.hwnd.is_null() {
+            self.pending_resize = true;
+        } else {
+            let (mw, mh) = self.max_hdr_dims();
+            if let Some(h) = self.hdr.as_mut() {
+                if !h.resize(mw, mh) {
+                    self.hdr = None;
+                    self.sync_hdr_mode();
+                    if let Some(h2) = &self.hdr {
+                        h2.set_opacity(TARGET_ALPHA as f32);
+                    } else {
+                        self.restore_sdr_layered();
+                    }
+                }
+            }
+            self.apply_pos(cx, cy);
+        }
+    }
+
+    pub fn set_user_scale(&mut self, new_scale: f32, anchor_btn: Option<i32>) -> bool {
+        let clamped = crate::core::normalize_overlay_scale(new_scale);
+        if (clamped - self.user_scale).abs() < 0.001 {
+            return false;
+        }
+        self.hide_inline_edit();
+        if self.anim_active {
+            self.anim_active = false;
+            self.anim_gen = self.anim_gen.wrapping_add(1);
+            if let Some(h) = &self.hdr {
+                h.set_opacity(TARGET_ALPHA as f32);
+            } else if !self.hwnd.is_null() {
+                unsafe {
+                    SetLayeredWindowAttributes(self.hwnd, 0, (TARGET_ALPHA * 255.0) as u8, LWA_ALPHA);
+                }
+            }
+        }
+
+        let old_anchor_btn = anchor_btn.map(|id| {
+            let r = self.btn_rect(id);
+            (
+                id,
+                self.target_x as f32 + r.x + r.w * 0.5,
+                self.target_y as f32 + r.y + r.h * 0.5,
+            )
+        });
+        let old_cx = self.target_x + self.width / 2;
+        let old_cy = self.target_y + self.height / 2;
+        let old_bottom = self.target_y + self.height;
+
+        self.user_scale = clamped;
+        self.scale = self.dpi_scale * OVERLAY_BASE_SCALE * clamped;
+        self.width = self.pi(736);
+        self.height = self.pi(186);
+
+        let (nx, ny) = if let Some((id, ax, ay)) = old_anchor_btn {
+            let nr = self.btn_rect(id);
+            (
+                (ax - (nr.x + nr.w * 0.5)).round() as i32,
+                (ay - (nr.y + nr.h * 0.5)).round() as i32,
+            )
+        } else if !self.has_saved_pos {
+            (old_cx - self.width / 2, old_bottom - self.height)
+        } else {
+            (old_cx - self.width / 2, old_cy - self.height / 2)
+        };
+        let (cx, cy) = self.clamp_to_virtual(nx, ny);
+        self.target_x = cx;
+        self.target_y = cy;
+        if self.edit_dpi > 0 {
+            let dpi = self.edit_dpi;
+            self.ensure_edit_font(dpi);
+        }
+        if self.visible && !self.hwnd.is_null() {
+            self.pending_resize = true;
+        } else {
+            self.apply_pos(cx, cy);
+        }
+        true
+    }
+
+    pub fn adjust_user_scale(
+        &mut self,
+        delta: f32,
+        anchor_btn: Option<i32>,
+        wrap_at_max: bool,
+    ) -> OverlayAction {
+        let next = step_overlay_scale(self.user_scale, delta, wrap_at_max);
+        if !self.set_user_scale(next, anchor_btn) {
+            return OverlayAction::None;
+        }
+        OverlayAction::ScaleChanged(self.user_scale)
+    }
+
+    fn sync_hdr_mode(&mut self) {
+        if self.hwnd.is_null() {
+            return;
+        }
+        const WS_EX_LAYERED: isize = 0x0008_0000;
+        let want_hdr = crate::hdr_overlay::is_hdr_active_at(
+            self.target_x + self.width / 2,
+            self.target_y + self.height / 2,
+        );
+        if want_hdr {
+            if self.hdr.is_none() {
+                let (mw, mh) = self.max_hdr_dims();
+                if let Some(p) = crate::hdr_overlay::HdrPresenter::new(
+                    self.hwnd,
+                    mw,
+                    mh,
+                    self.hdr_nits,
+                ) {
+                    unsafe {
+                        let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
+                        if (ex & WS_EX_LAYERED) != 0 {
+                            SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, ex & !WS_EX_LAYERED);
+                            SetWindowPos(
+                                self.hwnd,
+                                std::ptr::null_mut(),
+                                0,
+                                0,
+                                0,
+                                0,
+                                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                            );
+                        }
+                    }
+                    self.hdr = Some(p);
+                } else {
+                    crate::diagnostics::record("overlay", "hdr_init_failed");
+                }
+            }
+        } else if self.hdr.take().is_some() {
+            if self.focus_index == 6 {
+                self.focus_index = 4;
+            }
+            unsafe {
+                let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
+                if (ex & WS_EX_LAYERED) == 0 {
+                    SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED);
+                    SetWindowPos(
+                        self.hwnd,
+                        std::ptr::null_mut(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            }
+        }
+    }
+
+    pub fn release_hdr(&mut self) {
+        if self.hdr.take().is_some() && !self.hwnd.is_null() {
+            if self.focus_index == 6 {
+                self.focus_index = 4;
+            }
+            const WS_EX_LAYERED: isize = 0x0008_0000;
+            unsafe {
+                let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
+                if (ex & WS_EX_LAYERED) == 0 {
+                    SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED);
+                    SetWindowPos(
+                        self.hwnd,
+                        std::ptr::null_mut(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            }
+        }
+    }
+
+    pub fn on_display_change(&mut self) {
+        crate::diagnostics::record("display", "change");
+        if self.hwnd.is_null() {
+            return;
+        }
+        if self.has_saved_pos {
+            let (cx, cy) = self.clamp_to_virtual(self.target_x, self.target_y);
+            if cx != self.target_x || cy != self.target_y {
+                self.target_x = cx;
+                self.target_y = cy;
+                if self.visible && !self.anim_active {
+                    self.apply_pos(cx, cy);
+                }
+            }
+        }
+        if !self.visible {
+            if self.hdr.is_some()
+                && !crate::hdr_overlay::is_hdr_active_at(
+                    self.target_x + self.width / 2,
+                    self.target_y + self.height / 2,
+                )
+            {
+                self.sync_hdr_mode();
+            }
+            return;
+        }
+        self.refresh_hdr_after_move();
+    }
+
+    fn sync_mouse_passthrough(&self) {
+        if self.hwnd.is_null() {
+            return;
+        }
+        const WS_EX_TRANSPARENT: isize = 0x20;
+        unsafe {
+            let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
+            let want = if self.mouse_enabled {
+                ex & !WS_EX_TRANSPARENT
+            } else {
+                ex | WS_EX_TRANSPARENT
+            };
+            if want != ex {
+                SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, want);
+                SetWindowPos(
+                    self.hwnd,
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+        }
+    }
+
+    pub fn show_animated(&mut self) -> Vec<OverlayAction> {
+        let mut out = Vec::new();
+        if !self.has_saved_pos {
+            self.reset_position(false);
+        } else {
+            let (cx, cy) = self.clamp_to_virtual(self.target_x, self.target_y);
+            self.target_x = cx;
+            self.target_y = cy;
+        }
+        if self.move_mode {
+            self.move_mode = false;
+            out.push(OverlayAction::MoveModeChanged(false));
+        }
+        self.hide_inline_edit();
+        self.tracking_mouse = false;
+        self.focused_by_mouse = false;
+        self.sync_mouse_passthrough();
+        self.sync_hdr_mode();
+        self.sanitize_state();
+        self.update_dwm_border();
+
+        self.anim_opening = true;
+        self.anim_active = true;
+        self.pending_resize = false;
+        self.anim_gen = self.anim_gen.wrapping_add(1);
+        let start_y = self.target_y + self.pi(SLIDE_OFFSET);
+        self.last_anim_y = start_y;
+
+        if !self.visible {
+            self.visible = true;
+            if let Some(h) = &self.hdr {
+                h.set_opacity(0.0);
+            } else {
+                unsafe {
+                    SetLayeredWindowAttributes(self.hwnd, 0, 0, LWA_ALPHA);
+                }
+            }
+            unsafe {
+                SetWindowPos(
+                    self.hwnd,
+                    HWND_TOPMOST,
+                    self.target_x,
+                    start_y,
+                    self.width,
+                    self.height,
+                    SWP_NOACTIVATE,
+                );
+                ShowWindow(self.hwnd, 4 /* SW_SHOWNOACTIVATE */);
+            }
+        }
+        // Keep game focused (no pause / no alt-tab) and never release cursor clip in-game.
+        // Paint once before compositor animation moves the cached surface (zero per-frame repaints!)
+        self.invalidate();
+        out
+    }
+
+    pub fn hide_animated(&mut self) -> Vec<OverlayAction> {
+        let mut out = Vec::new();
+        if !self.visible {
+            return out;
+        }
+        self.hide_inline_edit();
+        if self.move_mode {
+            self.move_mode = false;
+            self.save_position();
+            out.push(OverlayAction::MoveModeChanged(false));
+        }
+        self.update_dwm_border();
+        self.anim_opening = false;
+        self.anim_active = true;
+        self.pending_resize = false;
+        self.anim_gen = self.anim_gen.wrapping_add(1);
+        self.last_anim_y = self.target_y;
+        out
+    }
+
+    /// Returns `(opening, gen, target_x, target_y, slide_px)` for the VSync compositor thread.
+    pub fn anim_params(&self) -> (bool, u64, i32, i32, i32) {
+        (
+            self.anim_opening,
+            self.anim_gen,
+            self.target_x,
+            self.target_y,
+            self.pi(SLIDE_OFFSET),
+        )
+    }
+
+    /// Applies one precomputed VSync frame directly on the UI thread (zero repaint, pure DWM move+fade).
+    pub fn apply_anim_frame(&mut self, gen: u64, alpha: u8, y: i32, done: bool) {
+        if !self.anim_active || gen != self.anim_gen {
+            return;
+        }
+        if y != self.last_anim_y {
+            self.last_anim_y = y;
+            unsafe {
+                SetWindowPos(
+                    self.hwnd,
+                    std::ptr::null_mut(),
+                    self.target_x,
+                    y,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+        }
+        if let Some(h) = &self.hdr {
+            h.set_opacity(alpha as f32 / 255.0);
+        } else {
+            unsafe {
+                SetLayeredWindowAttributes(self.hwnd, 0, alpha, LWA_ALPHA);
+            }
+        }
+        if done {
+            self.anim_active = false;
+            if !self.anim_opening {
+                self.visible = false;
+                unsafe {
+                    ShowWindow(self.hwnd, SW_HIDE);
+                    SetWindowPos(
+                        self.hwnd,
+                        std::ptr::null_mut(),
+                        self.target_x,
+                        self.target_y,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+                self.release_hdr();
+            }
+        }
+    }
+
+    pub fn set_move_mode(&mut self, on: bool) -> Vec<OverlayAction> {
+        let mut out = Vec::new();
+        if self.move_mode == on {
+            return out;
+        }
+        self.move_mode = on;
+        if !on {
+            self.save_position();
+        }
+        self.update_dwm_border();
+        self.invalidate();
+        out.push(OverlayAction::MoveModeChanged(on));
+        out
+    }
+
+    pub fn move_focus_vertical(&mut self, delta: i32) {
+        if self.move_mode {
+            return;
+        }
+        self.focused_by_mouse = false;
+        // Header buttons (4=Move, 5=Resize, 6=HDR nits, 8=Undo reset) are ONLY reachable via Up from slider 0,
+        // never by wrapping Down from the bottom slider. Disabled Buffer rows are skipped cleanly.
+        self.focus_index = if delta > 0 {
+            match self.focus_index {
+                4 | 5 | 6 | 8 => 0,
+                0 => {
+                    if self.is_slider_enabled(1) {
+                        1
+                    } else {
+                        2
+                    }
+                }
+                1 => 2,
+                2 => {
+                    if self.is_slider_enabled(3) {
+                        3
+                    } else {
+                        0
+                    }
+                }
+                3 => 0,
+                _ => 0,
+            }
+        } else {
+            match self.focus_index {
+                4 | 5 | 6 | 8 => self.focus_index,
+                0 => 4,
+                1 => 0,
+                2 => {
+                    if self.is_slider_enabled(1) {
+                        1
+                    } else {
+                        0
+                    }
+                }
+                3 => 2,
+                _ => 0,
+            }
+        };
+        self.invalidate();
+    }
+
+    pub fn move_focus_horizontal(&mut self, delta: i32) {
+        if self.move_mode {
+            return;
+        }
+        self.focused_by_mouse = false;
+        // Only active header buttons cycle horizontally.
+        if !Self::is_header_focus(self.focus_index) {
+            return;
+        }
+        let order = self.header_order();
+        let pos = order.iter().position(|&id| id == self.focus_index).unwrap_or(0);
+        let step = if delta >= 0 { 1 } else { order.len() - 1 };
+        self.focus_index = order[(pos + step) % order.len()];
+        self.invalidate();
+    }
+
+    pub fn adjust_focused(&mut self, delta: f64) -> OverlayAction {
+        if self.move_mode || !(0..4).contains(&self.focus_index) {
+            return OverlayAction::None;
+        }
+        let idx = self.focus_index as usize;
+        if !self.is_slider_enabled(idx) {
+            return OverlayAction::None;
+        }
+        let max_v = if idx == 1 || idx == 3 { 50.0 } else { 100.0 };
+        let cur = self.get_slider_val(idx);
+        let next = ((cur + delta).clamp(0.0, max_v) * 10.0).round() / 10.0;
+        if (next - cur).abs() < 0.0001 {
+            return OverlayAction::None;
+        }
+        self.set_slider_val(idx, next);
+        self.invalidate();
+        OverlayAction::SettingsChanged(self.settings.clone())
+    }
+
+    pub fn reset_all_sliders(&mut self) -> OverlayAction {
+        if !self.has_nonzero_settings() {
+            return OverlayAction::None;
+        }
+        self.reset_backup = Some(self.settings.clone());
+        self.settings.left_anti_dz = 0.0;
+        self.settings.left_buffer = 0.0;
+        self.settings.right_anti_dz = 0.0;
+        self.settings.right_buffer = 0.0;
+        self.hide_inline_edit();
+        if self.focus_index == 1 || self.focus_index == 3 {
+            self.focus_index -= 1;
+        }
+        self.invalidate();
+        OverlayAction::SettingsChanged(self.settings.clone())
+    }
+
+    pub fn reset_focused(&mut self) -> OverlayAction {
+        if self.move_mode || self.is_inline_editing() {
+            return OverlayAction::None;
+        }
+        self.reset_all_sliders()
+    }
+
+    pub fn reset_pos_or_hdr(&mut self, game_hwnd: HWND) -> OverlayAction {
+        if self.is_inline_editing() {
+            return OverlayAction::None;
+        }
+        if !self.move_mode && self.focus_index == 5 {
+            if self.set_user_scale(crate::core::DEFAULT_OVERLAY_SCALE, None) {
+                return OverlayAction::ScaleChanged(crate::core::DEFAULT_OVERLAY_SCALE);
+            }
+            return OverlayAction::None;
+        }
+        if !self.move_mode && self.focus_index == 6 && self.hdr.is_some() {
+            if self.set_hdr_nits(crate::core::DEFAULT_HDR_NITS) {
+                return OverlayAction::HdrNitsChanged(crate::core::DEFAULT_HDR_NITS);
+            }
+            return OverlayAction::None;
+        }
+        self.reset_position_for_hwnd(game_hwnd, true);
+        OverlayAction::None
+    }
+
+    pub fn press_focused(&mut self) -> Vec<OverlayAction> {
+        if self.move_mode {
+            return self.set_move_mode(false);
+        }
+        match self.focus_index {
+            4 => self.set_move_mode(true),
+            8 => vec![self.undo()],
+            _ => vec![],
+        }
+    }
+
+    fn get_slider_val(&self, idx: usize) -> f64 {
+        match idx {
+            0 => self.settings.left_anti_dz,
+            1 => self.settings.left_buffer,
+            2 => self.settings.right_anti_dz,
+            3 => self.settings.right_buffer,
+            _ => 0.0,
+        }
+    }
+
+    fn set_slider_val(&mut self, idx: usize, v: f64) {
+        self.clear_undo();
+        match idx {
+            0 => {
+                self.settings.left_anti_dz = v;
+                if v < 0.05 {
+                    self.settings.left_buffer = 0.0;
+                    if self.editing_val_idx == 1 {
+                        self.hide_inline_edit();
+                    }
+                    if self.focus_index == 1 {
+                        self.focus_index = 0;
+                    }
+                }
+            }
+            1 => self.settings.left_buffer = v,
+            2 => {
+                self.settings.right_anti_dz = v;
+                if v < 0.05 {
+                    self.settings.right_buffer = 0.0;
+                    if self.editing_val_idx == 3 {
+                        self.hide_inline_edit();
+                    }
+                    if self.focus_index == 3 {
+                        self.focus_index = 2;
+                    }
+                }
+            }
+            3 => self.settings.right_buffer = v,
+            _ => {}
+        }
+    }
+
+    fn row_rect(&self, i: usize) -> RectF {
+        let (x, y) = match i {
+            0 => (14, 81),
+            1 => (14, 111),
+            2 => (382, 81),
+            3 => (382, 111),
+            _ => (14, 81),
+        };
+        RectF::new(self.p(x), self.p(y), self.p(338), self.p(28))
+    }
+
+    fn slider_rect(&self, i: usize) -> RectF {
+        let (x, y) = match i {
+            0 => (80, 83),
+            1 => (80, 113),
+            2 => (448, 83),
+            3 => (448, 113),
+            _ => (80, 83),
+        };
+        RectF::new(self.p(x), self.p(y), self.p(204), self.p(24))
+    }
+
+    fn val_rect(&self, i: usize) -> RectF {
+        let (x, y) = match i {
+            0 => (290, 84),
+            1 => (290, 114),
+            2 => (658, 84),
+            3 => (658, 114),
+            _ => (290, 84),
+        };
+        RectF::new(self.p(x), self.p(y), self.p(56), self.p(22))
+    }
+
+    fn sun_fill_pct(nits: f32) -> u8 {
+        let norm = ((nits - crate::core::MIN_HDR_NITS)
+            / (crate::core::MAX_HDR_NITS - crate::core::MIN_HDR_NITS))
+            .clamp(0.0, 1.0);
+        (norm.sqrt() * 100.0).round() as u8
+    }
+
+    fn btn_rect(&self, id: i32) -> RectF {
+        match id {
+            4 => RectF::new(self.p(686), self.p(8), self.p(34), self.p(28)), // move cross
+            5 => RectF::new(self.p(644), self.p(8), self.p(34), self.p(28)), // resize arrows
+            6 => RectF::new(self.p(602), self.p(8), self.p(34), self.p(28)), // HDR sun brightness
+            8 => {
+                let x = if self.hdr.is_some() { 560 } else { 602 };
+                RectF::new(self.p(x), self.p(8), self.p(34), self.p(28)) // undo reset icon
+            }
+            _ => RectF::new(0.0, 0.0, 0.0, 0.0),
+        }
+    }
+
+    fn hit(r: RectF, x: i32, y: i32) -> bool {
+        let fx = x as f32;
+        let fy = y as f32;
+        fx >= r.x && fx <= r.x + r.w && fy >= r.y && fy <= r.y + r.h
+    }
+
+    fn draw_contents(&self, c: &Canvas, bindings: &ControllerBindings) {
+        c.clear(theme::SURFACE);
+
+        // Header logo + game title
+        c.draw_logo(self.p(29), self.p(22), self.p(11));
+        let title = self
+            .game
+            .as_ref()
+            .map(|g| g.name.as_str())
+            .unwrap_or("Anti-Deadzone Manager");
+
+        // Header buttons anchored right-to-left: [Undo] [HDR Sun] [Resize] [Move]
+        let rr5 = self.btn_rect(5);
+        let mut title_right = rr5.x;
+        let f5 = !self.move_mode && self.focus_index == 5;
+        let b5_bg = if self.hover_btn == 5 {
+            theme::HOVER
+        } else if f5 {
+            theme::BTN_FOCUS_BG
+        } else {
+            theme::ELEVATED
+        };
+        let b5_bd = Some(if f5 {
+            theme::BTN_FOCUS_BORDER
+        } else {
+            theme::BORDER
+        });
+        c.draw_button(
+            rr5,
+            self.p(6),
+            "",
+            IconKind::Resize,
+            b5_bg,
+            b5_bd,
+            theme::TEXT,
+            self.pt(8.5),
+            false,
+            self.scale,
+        );
+        if self.hdr.is_some() {
+            let hr = self.btn_rect(6);
+            title_right = hr.x;
+            let f6 = !self.move_mode && self.focus_index == 6;
+            let bg = if self.hover_btn == 6 {
+                theme::HOVER
+            } else if f6 {
+                theme::BTN_FOCUS_BG
+            } else {
+                theme::ELEVATED
+            };
+            let bd = Some(if f6 {
+                theme::BTN_FOCUS_BORDER
+            } else {
+                theme::BORDER
+            });
+            c.draw_button(
+                hr,
+                self.p(6),
+                "",
+                IconKind::Sun(Self::sun_fill_pct(self.hdr_nits)),
+                bg,
+                bd,
+                theme::TEXT,
+                self.pt(8.5),
+                false,
+                self.scale,
+            );
+        }
+        if self.can_undo() {
+            let r8 = self.btn_rect(8);
+            title_right = r8.x;
+            let f8 = !self.move_mode && self.focus_index == 8;
+            let bg = if self.hover_btn == 8 {
+                theme::HOVER
+            } else if f8 {
+                theme::BTN_FOCUS_BG
+            } else {
+                theme::ELEVATED
+            };
+            let bd = Some(if f8 {
+                theme::BTN_FOCUS_BORDER
+            } else {
+                theme::BORDER
+            });
+            c.draw_button(
+                r8,
+                self.p(6),
+                "",
+                IconKind::Undo,
+                bg,
+                bd,
+                theme::TEXT,
+                self.pt(8.5),
+                false,
+                self.scale,
+            );
+        }
+
+        // ONLY show MOVE MODE badge (never EDITING)
+        if self.move_mode {
+            let badge_w = self.p(78);
+            let badge_x = title_right - self.p(8) - badge_w;
+            title_right = badge_x;
+            let pr = RectF::new(badge_x, self.p(12), badge_w, self.p(20));
+            c.fill_round_rect(pr, self.p(4), theme::ACCENT.with_alpha(24));
+            c.draw_round_rect(pr, self.p(4), theme::ACCENT.with_alpha(110), 1.0);
+            c.draw_text("MOVE MODE", pr, self.pt(7.0), true, theme::ACCENT, HAlign::Center, false);
+        }
+
+        let title_x = self.p(50);
+        let title_w = (title_right - self.p(12) - title_x).max(self.p(80));
+        c.draw_text(
+            title,
+            RectF::new(title_x, 0.0, title_w, self.p(44)),
+            self.pt(11.25),
+            true,
+            theme::TEXT,
+            HAlign::Left,
+            true,
+        );
+
+        // Header button: ✛ Move (right-click or Y resets position)
+        let f4 = !self.move_mode && self.focus_index == 4;
+
+        let b4_bg = if self.move_mode {
+            theme::ACCENT
+        } else if self.hover_btn == 4 {
+            theme::HOVER
+        } else if f4 {
+            theme::BTN_FOCUS_BG
+        } else {
+            theme::ELEVATED
+        };
+        let b4_bd = if self.move_mode {
+            None
+        } else if f4 {
+            Some(theme::BTN_FOCUS_BORDER)
+        } else {
+            Some(theme::BORDER)
+        };
+        let b4_fg = if self.move_mode {
+            Rgb::rgb(255, 255, 255)
+        } else {
+            theme::TEXT
+        };
+        c.draw_button(
+            self.btn_rect(4),
+            self.p(6),
+            "",
+            IconKind::MoveCross,
+            b4_bg,
+            b4_bd,
+            b4_fg,
+            self.pt(8.5),
+            false,
+            self.scale,
+        );
+
+        // Dividers
+        c.draw_line(0.0, self.p(44), self.width as f32, self.p(44), theme::DIVIDER, 1.0);
+        c.draw_line(0.0, self.p(148), self.width as f32, self.p(148), theme::DIVIDER, 1.0);
+        c.draw_line(self.p(368), self.p(58), self.p(368), self.p(134), theme::DIVIDER, 1.0);
+
+        // Column headings
+        c.draw_text(
+            "Left stick",
+            RectF::new(self.p(22), self.p(55), self.p(140), self.p(20)),
+            self.pt(9.5),
+            true,
+            theme::TEXT,
+            HAlign::Left,
+            false,
+        );
+        c.draw_text(
+            "Right stick",
+            RectF::new(self.p(390), self.p(55), self.p(140), self.p(20)),
+            self.pt(9.5),
+            true,
+            theme::TEXT,
+            HAlign::Left,
+            false,
+        );
+
+        // Slider rows
+        let labels = ["Anti-DZ", "Buffer", "Anti-DZ", "Buffer"];
+        let maxes = [100.0, 50.0, 100.0, 50.0];
+        let lbl_x = [22, 22, 390, 390];
+        let lbl_y = [83, 113, 83, 113];
+
+        for i in 0..4 {
+            let enabled = self.is_slider_enabled(i);
+            let focused = enabled && !self.move_mode && self.focus_index == i as i32;
+            if focused {
+                let rr = self.row_rect(i);
+                c.fill_round_rect(rr, self.p(5), theme::ROW_FOCUS_BG);
+                c.draw_round_rect(rr, self.p(5), theme::ROW_FOCUS_BORDER, 1.5);
+                c.fill_rect(
+                    RectF::new(
+                        rr.x + self.p(2),
+                        rr.y + self.p(5),
+                        (3.0 * self.scale).max(2.5),
+                        rr.h - self.p(10),
+                    ),
+                    theme::ROW_FOCUS_BAR,
+                );
+            }
+
+            let label_col = if !enabled {
+                Rgb::rgb(82, 88, 102)
+            } else if focused {
+                theme::TEXT
+            } else {
+                theme::TEXT_DIM
+            };
+            let val_col = if !enabled {
+                Rgb::rgb(82, 88, 102)
+            } else {
+                theme::TEXT
+            };
+
+            c.draw_text(
+                labels[i],
+                RectF::new(self.p(lbl_x[i]), self.p(lbl_y[i]), self.p(56), self.p(24)),
+                self.pt(8.75),
+                false,
+                label_col,
+                HAlign::Left,
+                false,
+            );
+
+            let sr = self.slider_rect(i);
+            let display_val = if enabled { self.get_slider_val(i) } else { 0.0 };
+            c.draw_slider(
+                sr,
+                display_val,
+                maxes[i],
+                focused,
+                enabled && self.hover_slider == i as i32,
+                enabled && self.drag_slider == i as i32,
+                !enabled,
+            );
+
+            let vr = self.val_rect(i);
+            if enabled && self.editing_val_idx == i as i32 {
+                c.fill_round_rect(vr, self.p(4), theme::ELEVATED);
+                c.draw_round_rect(vr, self.p(4), theme::ACCENT, 1.0);
+            } else {
+                let txt = format!("{:.1}%", display_val);
+                c.draw_text(&txt, vr, self.pt(9.0), false, val_col, HAlign::Right, false);
+            }
+        }
+
+        // Bottom hint bar
+        let toggle = bindings.format_action(crate::bindings::PadAction::ToggleOverlay);
+        let select = bindings.format_action(crate::bindings::PadAction::SelectButton);
+        let back = bindings.format_action(crate::bindings::PadAction::CloseOverlay);
+        let rst_pos = bindings.format_action(crate::bindings::PadAction::ResetPosition);
+
+        let (hint_text, hint_col) = if self.move_mode {
+            let txt = if rst_pos != "Unbound" {
+                format!(
+                    "Move mode  |  Stick/D-pad Move  |  {} Reset pos  |  {} / {} Lock & save",
+                    rst_pos, select, back
+                )
+            } else {
+                format!(
+                    "Move mode   |   Stick or D-pad Move   |   {} / {} Lock & save",
+                    select, back
+                )
+            };
+            (txt, theme::ACCENT)
+        } else if self.focus_index < 0 {
+            (
+                format!("▲/▼ Select   |   {} / {} Close", back, toggle),
+                theme::TEXT_DIM,
+            )
+        } else if self.focus_index == 5 {
+            let txt = if self.focused_by_mouse {
+                "Click left/right or Scroll ±5%   |   Right-click Reset (100%)".to_string()
+            } else if rst_pos != "Unbound" {
+                format!(
+                    "◄/► Select  |  {}/{} ±10% (hold)  |  {}/{} ±5%  |  {} Reset (100%)",
+                    bindings.format_action(crate::bindings::PadAction::JumpMinus),
+                    bindings.format_action(crate::bindings::PadAction::JumpPlus),
+                    bindings.format_action(crate::bindings::PadAction::FineMinus),
+                    bindings.format_action(crate::bindings::PadAction::FinePlus),
+                    rst_pos
+                )
+            } else {
+                format!(
+                    "◄/► Select   |   {}/{} ±10% (hold)   |   {}/{} ±5%",
+                    bindings.format_action(crate::bindings::PadAction::JumpMinus),
+                    bindings.format_action(crate::bindings::PadAction::JumpPlus),
+                    bindings.format_action(crate::bindings::PadAction::FineMinus),
+                    bindings.format_action(crate::bindings::PadAction::FinePlus),
+                )
+            };
+            (txt, theme::TEXT_DIM)
+        } else if self.focus_index == 6 {
+            let txt = if rst_pos != "Unbound" {
+                format!(
+                    "◄/► Select  |  {}/{} ±10 (hold)  |  {}/{} ±1 nit  |  {} Reset (203)",
+                    bindings.format_action(crate::bindings::PadAction::JumpMinus),
+                    bindings.format_action(crate::bindings::PadAction::JumpPlus),
+                    bindings.format_action(crate::bindings::PadAction::FineMinus),
+                    bindings.format_action(crate::bindings::PadAction::FinePlus),
+                    rst_pos
+                )
+            } else {
+                format!(
+                    "◄/► Select   |   {}/{} ±10 (hold)   |   {}/{} ±1 nit",
+                    bindings.format_action(crate::bindings::PadAction::JumpMinus),
+                    bindings.format_action(crate::bindings::PadAction::JumpPlus),
+                    bindings.format_action(crate::bindings::PadAction::FineMinus),
+                    bindings.format_action(crate::bindings::PadAction::FinePlus),
+                )
+            };
+            (txt, theme::TEXT_DIM)
+        } else if self.focus_index == 8 {
+            (
+                format!(
+                    "◄/► Select   |   {} Undo reset   |   ▼ Sliders   |   {} / {} Close",
+                    select, back, toggle
+                ),
+                theme::TEXT_DIM,
+            )
+        } else if self.focus_index == 4 {
+            let txt = if rst_pos != "Unbound" {
+                format!(
+                    "◄/► Select  |  {} Move  |  {} Reset pos  |  ▼ Sliders  |  {} / {} Close",
+                    select, rst_pos, back, toggle
+                )
+            } else {
+                format!(
+                    "◄/► Select  |  {} Move  |  ▼ Sliders  |  {} / {} Close",
+                    select, back, toggle
+                )
+            };
+            (txt, theme::TEXT_DIM)
+        } else {
+            let rst = bindings.format_action(crate::bindings::PadAction::ResetSlider);
+            let hint = if rst != "Unbound" {
+                format!(
+                    "▲/▼ Row  |  ◄/► Adjust  |  {}/{} ±5%  |  {}/{} ±0.1%  |  {} Reset all  |  {} Close",
+                    bindings.format_action(crate::bindings::PadAction::JumpMinus),
+                    bindings.format_action(crate::bindings::PadAction::JumpPlus),
+                    bindings.format_action(crate::bindings::PadAction::FineMinus),
+                    bindings.format_action(crate::bindings::PadAction::FinePlus),
+                    rst,
+                    back
+                )
+            } else {
+                format!(
+                    "▲/▼ Row   |   ◄/► Adjust   |   {}/{} ±5%   |   {}/{} ±0.1%   |   {} Close",
+                    bindings.format_action(crate::bindings::PadAction::JumpMinus),
+                    bindings.format_action(crate::bindings::PadAction::JumpPlus),
+                    bindings.format_action(crate::bindings::PadAction::FineMinus),
+                    bindings.format_action(crate::bindings::PadAction::FinePlus),
+                    back
+                )
+            };
+            (hint, theme::TEXT_DIM)
+        };
+        c.draw_text(
+            &hint_text,
+            RectF::new(self.p(16), self.p(155), (self.width - self.pi(32)) as f32, self.p(22)),
+            self.pt(8.0),
+            false,
+            hint_col,
+            HAlign::Center,
+            true,
+        );
+
+        // Floating "<pct>%" popover pill while hovering or focusing the Resize button.
+        if self.hover_btn == 5 || (!self.move_mode && self.focus_index == 5) {
+            let rr = self.btn_rect(5);
+            let pw = self.p(50);
+            let ph = self.p(20);
+            let tip = RectF::new(
+                (rr.x + (rr.w - pw) * 0.5).clamp(self.p(8), self.width as f32 - pw - self.p(8)),
+                rr.y + rr.h + self.p(4),
+                pw,
+                ph,
+            );
+            c.fill_round_rect(tip, self.p(5), theme::ELEVATED);
+            c.draw_round_rect(tip, self.p(5), theme::BTN_FOCUS_BORDER, 1.0);
+            let txt = format!("{}%", (self.user_scale * 100.0).round() as i32);
+            c.draw_text(&txt, tip, self.pt(7.75), true, theme::TEXT, HAlign::Center, false);
+        }
+
+        // Floating "<nits> nits" popover pill only while hovering or focusing the Sun button.
+        if self.hdr.is_some() && (self.hover_btn == 6 || (!self.move_mode && self.focus_index == 6)) {
+            let hr = self.btn_rect(6);
+            let pw = self.p(66);
+            let ph = self.p(20);
+            let tip = RectF::new(
+                (hr.x + (hr.w - pw) * 0.5).clamp(self.p(8), self.width as f32 - pw - self.p(8)),
+                hr.y + hr.h + self.p(4),
+                pw,
+                ph,
+            );
+            c.fill_round_rect(tip, self.p(5), theme::ELEVATED);
+            c.draw_round_rect(tip, self.p(5), theme::BTN_FOCUS_BORDER, 1.0);
+            let txt = format!("{} nits", self.hdr_nits.round() as i32);
+            c.draw_text(&txt, tip, self.pt(7.75), true, theme::TEXT, HAlign::Center, false);
+        }
+    }
+
+    pub fn on_paint(&mut self, target_dc: *mut std::ffi::c_void, bindings: &ControllerBindings) {
+        if self.pending_resize {
+            self.pending_resize = false;
+            self.apply_pos(self.target_x, self.target_y);
+        }
+        let Some(c) = Canvas::new(target_dc, self.width, self.height) else {
+            return;
+        };
+        self.draw_contents(&c, bindings);
+
+        let mut hdr_ok = false;
+        if let Some(h) = self.hdr.as_mut() {
+            hdr_ok = h.present_bgra(c.bits, self.width, self.height);
+            if !hdr_ok {
+                // Device lost / TDR / driver reset: drop broken presenter, attempt one clean recreate,
+                // else fall back cleanly to WS_EX_LAYERED GDI so the overlay never turns blank/invisible.
+                self.hdr = None;
+                self.sync_hdr_mode();
+                if let Some(h2) = self.hdr.as_mut() {
+                    if !self.anim_active {
+                        h2.set_opacity(TARGET_ALPHA as f32);
+                    }
+                    hdr_ok = h2.present_bgra(c.bits, self.width, self.height);
+                }
+                if !hdr_ok {
+                    self.restore_sdr_layered();
+                }
+            }
+        }
+        if !hdr_ok {
+            unsafe {
+                BitBlt(target_dc, 0, 0, self.width, self.height, c.mem_dc, 0, 0, SRCCOPY);
+            }
+        }
+    }
+
+    fn set_slider_from_x(&mut self, idx: usize, x: i32) -> OverlayAction {
+        let sr = self.slider_rect(idx);
+        let pad = 8.0 * (sr.h / 24.0).max(0.6);
+        let left = sr.x + pad;
+        let right = (sr.x + sr.w - pad).max(left + 10.0);
+        let t = ((x as f32 - left) / (right - left)).clamp(0.0, 1.0) as f64;
+        let max_v = if idx == 1 || idx == 3 { 50.0 } else { 100.0 };
+        let val = (t * max_v * 10.0).round() / 10.0;
+        let cur = self.get_slider_val(idx);
+        if (val - cur).abs() < 0.0001 {
+            return OverlayAction::None;
+        }
+        self.set_slider_val(idx, val);
+        self.invalidate();
+        OverlayAction::SettingsChanged(self.settings.clone())
+    }
+
+    pub fn on_mouse_down(&mut self, x: i32, y: i32) -> Vec<OverlayAction> {
+        let mut out = Vec::new();
+        if !self.mouse_enabled {
+            return out;
+        }
+        if self.editing_val_idx >= 0 {
+            out.push(self.commit_inline_edit());
+        }
+
+        // In Move Mode: clicking ✛ exits Move Mode; dragging anywhere else moves the overlay.
+        if self.move_mode {
+            if Self::hit(self.btn_rect(4), x, y) {
+                out.extend(self.set_move_mode(false));
+                return out;
+            }
+            self.dragging_win = true;
+            unsafe {
+                GetCursorPos(&mut self.drag_start);
+            }
+            return out;
+        }
+
+        // Buttons
+        for id in [8, 6, 5, 4] {
+            if id == 8 && !self.can_undo() {
+                continue;
+            }
+            if id == 6 && self.hdr.is_none() {
+                continue;
+            }
+            if Self::hit(self.btn_rect(id), x, y) {
+                match id {
+                    4 => {
+                        out.extend(self.set_move_mode(true));
+                        return out;
+                    }
+                    5 => {
+                        let r = self.btn_rect(5);
+                        let delta = if (x as f32) < r.x + r.w * 0.5 { -0.05 } else { 0.05 };
+                        let a = self.adjust_user_scale(delta, Some(5), true);
+                        out.push(a);
+                        return out;
+                    }
+                    6 => {
+                        let r = self.btn_rect(6);
+                        let delta = if (x as f32) < r.x + r.w * 0.5 { -10.0 } else { 10.0 };
+                        let a = self.adjust_hdr_nits(delta, true);
+                        out.push(a);
+                        return out;
+                    }
+                    8 => {
+                        out.push(self.undo());
+                        return out;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Sliders
+        for i in 0..4 {
+            if !self.is_slider_enabled(i) {
+                continue;
+            }
+            if Self::hit(self.slider_rect(i), x, y) {
+                self.focus_index = i as i32;
+                self.drag_slider = i as i32;
+                out.push(self.set_slider_from_x(i, x));
+                self.invalidate();
+                return out;
+            }
+            if Self::hit(self.val_rect(i), x, y) {
+                self.open_inline_edit(i as i32);
+                return out;
+            }
+        }
+
+        // Header drag
+        if y < self.pi(44) {
+            self.dragging_win = true;
+            unsafe {
+                GetCursorPos(&mut self.drag_start);
+            }
+        }
+        out
+    }
+
+    pub fn on_mouse_move(&mut self, x: i32, y: i32) -> OverlayAction {
+        if !self.mouse_enabled {
+            return OverlayAction::None;
+        }
+        if self.dragging_win {
+            let mut now = POINT { x: 0, y: 0 };
+            unsafe {
+                GetCursorPos(&mut now);
+            }
+            let dx = now.x - self.drag_start.x;
+            let dy = now.y - self.drag_start.y;
+            self.drag_start = now;
+            self.move_by(dx, dy);
+            return OverlayAction::None;
+        }
+        if self.drag_slider >= 0 {
+            return self.set_slider_from_x(self.drag_slider as usize, x);
+        }
+        // Ignore stationary/synthetic WM_MOUSEMOVE events so mouse never fights controller nav.
+        if (x, y) == self.last_mouse_pos {
+            return OverlayAction::None;
+        }
+        self.last_mouse_pos = (x, y);
+        let mut hs = -1;
+        let mut hover_row = -1;
+        for i in 0..4 {
+            if !self.is_slider_enabled(i) {
+                continue;
+            }
+            if Self::hit(self.slider_rect(i), x, y) {
+                hs = i as i32;
+                hover_row = i as i32;
+                break;
+            }
+            if Self::hit(self.row_rect(i), x, y) {
+                hover_row = i as i32;
+            }
+        }
+        let mut hb = -1;
+        for id in [8, 6, 5, 4] {
+            if id == 8 && !self.can_undo() {
+                continue;
+            }
+            if id == 6 && self.hdr.is_none() {
+                continue;
+            }
+            if Self::hit(self.btn_rect(id), x, y) {
+                hb = id;
+                break;
+            }
+        }
+        let mut focus_changed = false;
+        if !self.move_mode {
+            let new_focus = if hover_row >= 0 {
+                hover_row
+            } else if Self::is_header_focus(hb) {
+                hb
+            } else {
+                -1
+            };
+            if new_focus >= 0 {
+                self.focused_by_mouse = true;
+                if new_focus != self.focus_index {
+                    self.focus_index = new_focus;
+                    focus_changed = true;
+                }
+            } else if self.focused_by_mouse && self.focus_index >= 0 {
+                self.focus_index = -1;
+                self.focused_by_mouse = false;
+                focus_changed = true;
+            }
+        }
+        if hs != self.hover_slider || hb != self.hover_btn || focus_changed {
+            self.hover_slider = hs;
+            self.hover_btn = hb;
+            self.invalidate();
+        }
+        OverlayAction::None
+    }
+
+    pub fn on_mouse_leave(&mut self) {
+        self.tracking_mouse = false;
+        self.last_mouse_pos = (-99999, -99999);
+        if self.drag_slider >= 0 || self.dragging_win {
+            return;
+        }
+        let mut changed = self.hover_slider != -1 || self.hover_btn != -1;
+        self.hover_slider = -1;
+        self.hover_btn = -1;
+        if self.focused_by_mouse && !self.move_mode && self.focus_index >= 0 {
+            self.focus_index = -1;
+            self.focused_by_mouse = false;
+            changed = true;
+        }
+        if changed {
+            self.invalidate();
+        }
+    }
+
+    pub fn on_mouse_up(&mut self) {
+        if self.dragging_win {
+            self.dragging_win = false;
+            self.save_position();
+        }
+        if self.drag_slider >= 0 {
+            self.drag_slider = -1;
+            self.invalidate();
+        }
+    }
+
+    pub fn on_right_click(&mut self, x: i32, y: i32) -> OverlayAction {
+        if !self.mouse_enabled {
+            return OverlayAction::None;
+        }
+        if Self::hit(self.btn_rect(4), x, y) {
+            self.reset_position(true);
+            return OverlayAction::None;
+        }
+        if self.move_mode {
+            return OverlayAction::None;
+        }
+        if Self::hit(self.btn_rect(5), x, y)
+            && self.set_user_scale(crate::core::DEFAULT_OVERLAY_SCALE, Some(5))
+        {
+            return OverlayAction::ScaleChanged(crate::core::DEFAULT_OVERLAY_SCALE);
+        }
+        if self.hdr.is_some()
+            && Self::hit(self.btn_rect(6), x, y)
+            && self.set_hdr_nits(crate::core::DEFAULT_HDR_NITS)
+        {
+            return OverlayAction::HdrNitsChanged(crate::core::DEFAULT_HDR_NITS);
+        }
+        OverlayAction::None
+    }
+
+    pub fn on_mouse_wheel(&mut self, x: i32, y: i32, delta: i32, shift: bool) -> OverlayAction {
+        if !self.mouse_enabled || self.move_mode {
+            return OverlayAction::None;
+        }
+        if Self::hit(self.btn_rect(5), x, y) {
+            return self.adjust_user_scale(if delta > 0 { 0.05 } else { -0.05 }, Some(5), false);
+        }
+        if self.hdr.is_some() && Self::hit(self.btn_rect(6), x, y) {
+            let step = if shift { 1.0 } else { 10.0 };
+            return self.adjust_hdr_nits(if delta > 0 { step } else { -step }, false);
+        }
+        for i in 0..4 {
+            if !self.is_slider_enabled(i) {
+                continue;
+            }
+            if Self::hit(self.slider_rect(i), x, y) || Self::hit(self.row_rect(i), x, y) {
+                let step = if shift { 0.1 } else { 0.5 };
+                let max_v = if i == 1 || i == 3 { 50.0 } else { 100.0 };
+                let cur = self.get_slider_val(i);
+                let next = ((cur + if delta > 0 { step } else { -step }).clamp(0.0, max_v) * 10.0)
+                    .round()
+                    / 10.0;
+                if (next - cur).abs() < 0.0001 {
+                    return OverlayAction::None;
+                }
+                self.set_slider_val(i, next);
+                self.invalidate();
+                return OverlayAction::SettingsChanged(self.settings.clone());
+            }
+        }
+        OverlayAction::None
+    }
+
+    fn open_inline_edit(&mut self, idx: i32) {
+        if self.edit_hwnd.is_null() {
+            return;
+        }
+        self.editing_val_idx = idx;
+        let vr = self.val_rect(idx as usize);
+        let val = format!("{:.1}", self.get_slider_val(idx as usize));
+        let w = crate::core::to_wide(&val);
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::SetWindowTextW(self.edit_hwnd, w.as_ptr());
+            SetWindowPos(
+                self.edit_hwnd,
+                std::ptr::null_mut(),
+                vr.x as i32 + 3,
+                vr.y as i32 + 2,
+                vr.w as i32 - 6,
+                vr.h as i32 - 4,
+                SWP_NOZORDER,
+            );
+            ShowWindow(self.edit_hwnd, SW_SHOW);
+            windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus(self.edit_hwnd);
+            SendMessageW(self.edit_hwnd, 0x00B1 /* EM_SETSEL */, 0, -1isize);
+        }
+        self.invalidate();
+    }
+
+    pub fn hide_inline_edit(&mut self) {
+        if self.editing_val_idx < 0 {
+            return;
+        }
+        self.editing_val_idx = -1;
+        if !self.edit_hwnd.is_null() {
+            unsafe {
+                ShowWindow(self.edit_hwnd, SW_HIDE);
+            }
+        }
+        self.invalidate();
+    }
+
+    pub fn commit_inline_edit(&mut self) -> OverlayAction {
+        let idx = self.editing_val_idx;
+        if idx < 0 || self.edit_hwnd.is_null() {
+            return OverlayAction::None;
+        }
+        let mut buf = [0u16; 64];
+        let len = unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::GetWindowTextW(
+                self.edit_hwnd,
+                buf.as_mut_ptr(),
+                64,
+            )
+        };
+        let raw = String::from_utf16_lossy(&buf[..len.max(0) as usize])
+            .trim()
+            .replace('%', "")
+            .replace(',', ".");
+        self.editing_val_idx = -1;
+        unsafe {
+            ShowWindow(self.edit_hwnd, SW_HIDE);
+        }
+        if let Ok(parsed) = raw.parse::<f64>() {
+            if parsed.is_finite() {
+                let max_v = if idx == 1 || idx == 3 { 50.0 } else { 100.0 };
+                let clamped = (parsed.clamp(0.0, max_v) * 10.0).round() / 10.0;
+                if (clamped - self.get_slider_val(idx as usize)).abs() < 0.0001 {
+                    self.invalidate();
+                    return OverlayAction::None;
+                }
+                self.set_slider_val(idx as usize, clamped);
+                self.invalidate();
+                return OverlayAction::SettingsChanged(self.settings.clone());
+            }
+        }
+        self.invalidate();
+        OverlayAction::None
+    }
+
+    pub fn ensure_edit_font(&mut self, dpi: u32) {
+        let dpi_changed = self.edit_dpi != dpi;
+        self.edit_dpi = dpi;
+        if self.edit_brush.is_null() {
+            self.edit_brush = unsafe { CreateSolidBrush(theme::ELEVATED.to_colorref()) };
+        }
+        if self.edit_font.is_null()
+            || dpi_changed
+            || (self.edit_font_scale - self.user_scale).abs() > 0.001
+        {
+            let old_font = self.edit_font;
+            let h = -((9.0 * dpi as f32 / 72.0 * OVERLAY_BASE_SCALE * self.user_scale).round() as i32);
+            let face = crate::core::to_wide("Segoe UI");
+            let new_font = unsafe {
+                CreateFontW(
+                    h,
+                    0,
+                    0,
+                    0,
+                    400,
+                    0,
+                    0,
+                    0,
+                    1,
+                    0,
+                    0,
+                    5,
+                    0,
+                    face.as_ptr(),
+                )
+            };
+            self.edit_font = new_font;
+            self.edit_font_scale = self.user_scale;
+            if !self.edit_hwnd.is_null() {
+                unsafe {
+                    SendMessageW(self.edit_hwnd, WM_SETFONT, self.edit_font as usize, 1);
+                }
+            }
+            if !old_font.is_null() {
+                unsafe {
+                    DeleteObject(old_font);
+                }
+            }
+        }
+    }
+
+    pub fn invalidate(&self) {
+        if !self.hwnd.is_null() {
+            unsafe {
+                windows_sys::Win32::Graphics::Gdi::InvalidateRect(self.hwnd, std::ptr::null(), 0);
+            }
+        }
+    }
+}
+
+impl Drop for OverlayState {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.edit_font.is_null() {
+                DeleteObject(self.edit_font);
+            }
+            if !self.edit_brush.is_null() {
+                DeleteObject(self.edit_brush);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spatial_nav_and_ab_select() {
+        let mut ov = OverlayState::new(1.0);
+        // Starts with nothing selected and no Undo button; header cycles [4, 5].
+        assert_eq!(ov.focus_index, -1);
+        assert!(!ov.can_undo());
+        ov.adjust_focused(5.0);
+        assert!((ov.settings.left_anti_dz - 0.0).abs() < 0.001);
+        // Both Buffers are disabled when their Anti-DZ is 0.0%
+        assert!(!ov.is_slider_enabled(1));
+        assert!(!ov.is_slider_enabled(3));
+        assert!(!ov.has_nonzero_settings());
+        ov.move_focus_vertical(1);
+        assert_eq!(ov.focus_index, 0);
+        // Disabled Buffer rows (1, 3) are skipped cleanly: 0 -> 2 -> 0
+        ov.move_focus_vertical(1);
+        assert_eq!(ov.focus_index, 2);
+        ov.move_focus_vertical(1);
+        assert_eq!(ov.focus_index, 0);
+        ov.move_focus_vertical(-1);
+        assert_eq!(ov.focus_index, 4);
+        ov.move_focus_horizontal(1);
+        assert_eq!(ov.focus_index, 5); // cycles [5, 4] when no HDR & no Reset undo
+        ov.move_focus_horizontal(1);
+        assert_eq!(ov.focus_index, 4);
+        // Raising Right Anti-DZ (2) enables Right Buffer (3); normal edits do NOT show Undo button (8)
+        ov.move_focus_vertical(1); // 0
+        ov.move_focus_vertical(1); // 2
+        assert_eq!(ov.focus_index, 2);
+        ov.adjust_focused(15.0);
+        assert!(ov.is_slider_enabled(3));
+        assert!(ov.has_nonzero_settings());
+        assert!(!ov.can_undo());
+        ov.move_focus_vertical(1);
+        assert_eq!(ov.focus_index, 3);
+        // Direct slider adjustment (no A required!)
+        ov.adjust_focused(19.5);
+        assert!((ov.settings.right_buffer - 19.5).abs() < 0.001);
+        ov.adjust_focused(0.1);
+        assert!((ov.settings.right_buffer - 19.6).abs() < 0.001);
+        ov.adjust_focused(500.0);
+        assert!((ov.settings.right_buffer - 50.0).abs() < 0.001);
+        assert!(!ov.can_undo());
+        // Wrapping Down from enabled Right Buffer goes back to 0
+        ov.move_focus_vertical(1);
+        assert_eq!(ov.focus_index, 0);
+        // Up into header (4), cycles [5, 4] while no Reset undo exists
+        ov.move_focus_vertical(-1);
+        assert_eq!(ov.focus_index, 4);
+        ov.move_focus_vertical(-1);
+        assert_eq!(ov.focus_index, 4);
+        ov.move_focus_horizontal(1);
+        assert_eq!(ov.focus_index, 5);
+        ov.move_focus_horizontal(1);
+        assert_eq!(ov.focus_index, 4);
+        // Adjust does nothing while on header
+        ov.adjust_focused(-5.0);
+        assert!((ov.settings.right_buffer - 50.0).abs() < 0.001);
+        // Move mode blocks all input including sticks (1); overlay open blocks ALL buttons+triggers (2, sticks live!).
+        assert_eq!(ov.block_mode(), 0);
+        ov.visible = true;
+        assert_eq!(ov.block_mode(), 2);
+        ov.move_focus_vertical(1);
+        assert_eq!(ov.focus_index, 0);
+        assert_eq!(ov.block_mode(), 2);
+        ov.set_move_mode(true);
+        assert!(ov.should_block_game_input());
+        assert_eq!(ov.block_mode(), 1);
+        ov.set_move_mode(false);
+        assert!(!ov.should_block_game_input());
+        assert_eq!(ov.block_mode(), 2);
+        // A on brightness button (6) does NOT reset brightness
+        ov.focus_index = 6;
+        ov.hdr_nits = 500.0;
+        ov.press_focused();
+        assert!((ov.hdr_nits - 500.0).abs() < 0.001);
+        ov.focus_index = 0;
+        // X (reset_focused) ALWAYS resets ALL 4 sliders to 0.0% regardless of focus, and shows Undo reset (8)
+        ov.adjust_focused(12.0);
+        ov.move_focus_vertical(1); // 1 (enabled now)
+        assert_eq!(ov.focus_index, 1);
+        ov.adjust_focused(4.0);
+        ov.move_focus_vertical(1); // 2
+        assert_eq!(ov.focus_index, 2);
+        ov.reset_focused(); // resets ALL 4 sliders!
+        assert!(!ov.has_nonzero_settings());
+        assert!((ov.settings.left_anti_dz + ov.settings.left_buffer + ov.settings.right_anti_dz + ov.settings.right_buffer).abs() < 0.001);
+        assert!(!ov.is_slider_enabled(1));
+        assert!(!ov.is_slider_enabled(3));
+        assert!(ov.can_undo());
+        // Header now cycles [8, 5, 4], and pressing A on 8 restores all 4 values & hides button 8
+        ov.move_focus_vertical(-1); // 0
+        ov.move_focus_vertical(-1); // 4
+        ov.move_focus_horizontal(1); // 8 (wraps right from 4 -> 8)
+        assert_eq!(ov.focus_index, 8);
+        assert_eq!(ov.block_mode(), 2);
+        ov.press_focused();
+        assert!(!ov.can_undo());
+        assert_eq!(ov.focus_index, 0);
+        assert!((ov.settings.left_anti_dz - 12.0).abs() < 0.001);
+        assert!((ov.settings.left_buffer - 4.0).abs() < 0.001);
+        assert!((ov.settings.right_anti_dz - 15.0).abs() < 0.001);
+        assert!((ov.settings.right_buffer - 50.0).abs() < 0.001);
+        assert!(ov.is_slider_enabled(1));
+        assert!(ov.is_slider_enabled(3));
+        // Making a new slider edit after Reset clears reset_backup so Undo disappears
+        ov.reset_all_sliders();
+        assert!(ov.can_undo());
+        ov.focus_index = 0;
+        ov.adjust_focused(5.0);
+        assert!(!ov.can_undo());
+        // adjust_focused ignores a directly targeted disabled slider
+        ov.reset_all_sliders();
+        ov.focus_index = 1;
+        ov.adjust_focused(5.0);
+        assert!((ov.settings.left_buffer - 0.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn disabled_buffer_mouse_and_reset_edge_cases() {
+        let mut ov = OverlayState::new(1.0);
+        // Phantom .ini: Buffer > 0 while Anti-DZ == 0
+        ov.settings.left_anti_dz = 0.0;
+        ov.settings.left_buffer = 5.0;
+        ov.focus_index = 1;
+        assert!(!ov.has_nonzero_settings());
+        ov.sanitize_state();
+        assert!((ov.settings.left_buffer - 0.0).abs() < 0.001);
+        assert_eq!(ov.focus_index, 0);
+        ov.focus_index = 8;
+        ov.sanitize_state();
+        assert_eq!(ov.focus_index, -1);
+
+        // Mouse interactions on disabled Buffer row/val are completely ignored
+        let s1 = ov.slider_rect(1);
+        let v1 = ov.val_rect(1);
+        let sx = (s1.x + s1.w * 0.5) as i32;
+        let sy = (s1.y + s1.h * 0.5) as i32;
+        ov.on_mouse_move(sx, sy);
+        assert_eq!(ov.focus_index, -1);
+        assert_eq!(ov.hover_slider, -1);
+        ov.on_mouse_down(sx, sy);
+        ov.on_mouse_down((v1.x + 5.0) as i32, (v1.y + 5.0) as i32);
+        ov.on_mouse_wheel(sx, sy, 120, false);
+        ov.on_right_click(sx, sy);
+        assert!((ov.settings.left_buffer - 0.0).abs() < 0.001);
+        assert!(!ov.is_inline_editing());
+        assert!(!ov.can_undo());
+
+        // Normal slider drag & wheel edits do NOT show Undo reset button
+        ov.settings.left_anti_dz = 25.0;
+        let s0 = ov.slider_rect(0);
+        let left = s0.x + 8.0;
+        let w = s0.w - 16.0;
+        let x25 = (left + 0.25 * w).round() as i32;
+        let x50 = (left + 0.50 * w).round() as i32;
+        let y0 = (s0.y + s0.h * 0.5) as i32;
+        ov.on_mouse_down(x25, y0);
+        ov.on_mouse_move(x50, y0);
+        ov.on_mouse_up();
+        ov.on_mouse_wheel(x50, y0, 120, false);
+        assert!(!ov.can_undo());
+
+        // Right-click on slider does NOT reset (only X resets all)
+        let before = ov.settings.left_anti_dz;
+        ov.on_right_click(x25, y0);
+        assert!((ov.settings.left_anti_dz - before).abs() < 0.001);
+        assert!(!ov.can_undo());
+
+        // Reset via X shows Undo button (8); clicking it restores exact value & hides button 8
+        ov.reset_all_sliders();
+        assert!(ov.can_undo());
+        assert!((ov.settings.left_anti_dz - 0.0).abs() < 0.001);
+        let r8 = ov.btn_rect(8);
+        ov.on_mouse_down((r8.x + r8.w * 0.5) as i32, (r8.y + r8.h * 0.5) as i32);
+        assert!((ov.settings.left_anti_dz - before).abs() < 0.001);
+        assert!(!ov.can_undo());
+
+        // clear_undo wipes backup and clears focus/hover from 8
+        ov.reset_all_sliders();
+        assert!(ov.can_undo());
+        ov.focus_index = 8;
+        ov.hover_btn = 8;
+        ov.clear_undo();
+        assert!(!ov.can_undo());
+        assert_eq!(ov.hover_btn, -1);
+        assert_eq!(ov.focus_index, 0);
+
+        // Header button layout has zero horizontal overlaps at 1.0x and 1.5x DPI
+        for scale in [1.0f32, 1.5f32] {
+            let mut o = OverlayState::new(scale);
+            o.reset_backup = Some(AntiDeadzoneSettings::default());
+            let b8 = o.btn_rect(8); // SDR Undo reset slot (o.hdr is None -> x=602)
+            let b6 = o.btn_rect(6); // HDR slot (x=602)
+            let b5 = o.btn_rect(5); // Resize slot (x=644)
+            let b4 = o.btn_rect(4); // Move slot (flush right at 720)
+            assert!(b8.x + b8.w < b5.x);
+            assert!(b6.x + b6.w < b5.x);
+            assert!(b5.x + b5.w < b4.x);
+            assert!(b4.x + b4.w <= o.width as f32);
+        }
+        assert_eq!(OverlayState::sun_fill_pct(50.0), 0);
+        assert_eq!(OverlayState::sun_fill_pct(203.0), 40);
+        assert_eq!(OverlayState::sun_fill_pct(1000.0), 100);
+        assert!(OverlayState::sun_fill_pct(500.0) > OverlayState::sun_fill_pct(203.0));
+    }
+
+    #[test]
+    fn overlay_resize_button_mouse_controller_and_bounds() {
+        let mut ov = OverlayState::new(1.25);
+        assert!((ov.user_scale - 1.0).abs() < 0.001);
+        assert_eq!(ov.width, (736.0 * 1.25 * OVERLAY_BASE_SCALE).round() as i32);
+
+        // Mouse click right half of Resize button (5) grows +5%; left half shrinks -5%
+        let r5 = ov.btn_rect(5);
+        let acts = ov.on_mouse_down((r5.x + r5.w * 0.75) as i32, (r5.y + r5.h * 0.5) as i32);
+        assert!(matches!(acts.last(), Some(OverlayAction::ScaleChanged(s)) if (*s - 1.05).abs() < 0.001));
+        assert_eq!(ov.width, (736.0 * 1.25 * OVERLAY_BASE_SCALE * 1.05f32).round() as i32);
+
+        let r5b = ov.btn_rect(5);
+        let acts = ov.on_mouse_down((r5b.x + r5b.w * 0.25) as i32, (r5b.y + r5b.h * 0.5) as i32);
+        assert!(matches!(acts.last(), Some(OverlayAction::ScaleChanged(s)) if (*s - 1.00).abs() < 0.001));
+
+        // Scroll up grows +5%, right-click resets to 100%
+        let r5c = ov.btn_rect(5);
+        let a = ov.on_mouse_wheel((r5c.x + r5c.w * 0.5) as i32, (r5c.y + r5c.h * 0.5) as i32, 120, false);
+        assert!(matches!(a, OverlayAction::ScaleChanged(s) if (s - 1.05).abs() < 0.001));
+        let r5d = ov.btn_rect(5);
+        let a = ov.on_right_click((r5d.x + r5d.w * 0.5) as i32, (r5d.y + r5d.h * 0.5) as i32);
+        assert!(matches!(a, OverlayAction::ScaleChanged(s) if (s - 1.00).abs() < 0.001));
+
+        // Clamping + NaN safety + controller A does NOT resize, and Y resets to 100%
+        assert!(ov.set_user_scale(99.0, None));
+        assert!((ov.user_scale - crate::core::MAX_OVERLAY_SCALE).abs() < 0.001);
+        ov.focus_index = 5;
+        let acts = ov.press_focused();
+        assert!(acts.is_empty());
+        assert!((ov.user_scale - crate::core::MAX_OVERLAY_SCALE).abs() < 0.001);
+        let a = ov.reset_pos_or_hdr(std::ptr::null_mut());
+        assert!(matches!(a, OverlayAction::ScaleChanged(s) if (s - 1.0).abs() < 0.001));
+        assert!((crate::core::normalize_overlay_scale(f32::NAN) - 1.0).abs() < 0.001);
+        assert!((crate::core::normalize_overlay_scale(f32::INFINITY) - 1.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn tap_wraps_from_max_to_min_while_hold_clamps() {
+        // HDR nits: intermediate steps clamp to 1000 first; single tap at 1000 wraps to 50; hold clamps.
+        assert!((step_hdr_nits(995.0, 10.0, true) - 1000.0).abs() < 0.01);
+        assert!((step_hdr_nits(1000.0, 10.0, true) - 50.0).abs() < 0.01);
+        assert!((step_hdr_nits(1000.0, 1.0, true) - 50.0).abs() < 0.01);
+        assert!((step_hdr_nits(1000.0, 10.0, false) - 1000.0).abs() < 0.01);
+        assert!((step_hdr_nits(1000.0, 50.0, false) - 1000.0).abs() < 0.01);
+        assert!((step_hdr_nits(50.0, -10.0, true) - 50.0).abs() < 0.01);
+
+        // Overlay scale: intermediate steps clamp to 1.50 first; single tap at 1.50 wraps to 0.75; hold clamps.
+        assert!((step_overlay_scale(1.45, 0.10, true) - 1.50).abs() < 0.001);
+        assert!((step_overlay_scale(1.50, 0.10, true) - 0.75).abs() < 0.001);
+        assert!((step_overlay_scale(1.50, 0.05, true) - 0.75).abs() < 0.001);
+        assert!((step_overlay_scale(1.50, 0.10, false) - 1.50).abs() < 0.001);
+        assert!((step_overlay_scale(1.50, 0.05, false) - 1.50).abs() < 0.001);
+        assert!((step_overlay_scale(0.80, -0.10, true) - 0.75).abs() < 0.001);
+        assert!((step_overlay_scale(0.75, -0.05, true) - 1.50).abs() < 0.001);
+        assert!((step_overlay_scale(0.75, -0.10, false) - 0.75).abs() < 0.001);
+
+        // End-to-end on OverlayState for Resize button
+        let mut ov = OverlayState::new(1.0);
+        ov.set_user_scale(crate::core::MAX_OVERLAY_SCALE, None);
+        assert!(matches!(ov.adjust_user_scale(0.10, None, false), OverlayAction::None));
+        assert!((ov.user_scale - 1.50).abs() < 0.001);
+        let a = ov.adjust_user_scale(0.05, None, true);
+        assert!(matches!(a, OverlayAction::ScaleChanged(s) if (s - 0.75).abs() < 0.001));
+        let (mw, mh) = ov.max_hdr_dims();
+        assert!(mw >= ov.width && mh >= ov.height);
+        ov.set_user_scale(crate::core::MAX_OVERLAY_SCALE, None);
+        let (mw2, mh2) = ov.max_hdr_dims();
+        assert!(mw2 >= ov.width && mh2 >= ov.height);
+        ov.pending_resize = true;
+        ov.visible = true;
+        ov.hide_animated();
+        assert!(!ov.pending_resize);
+    }
+}
