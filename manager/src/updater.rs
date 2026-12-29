@@ -5,7 +5,7 @@
 //! and zero impact on 1% / 0.1% game lows (silent checks run at THREAD_PRIORITY_IDLE only when
 //! opening the Manager window, at most once every 12 hours).
 
-use crate::core::{to_wide, update_uninstall_display_version, APP_VERSION};
+use crate::core::{to_wide, APP_VERSION};
 use serde::Deserialize;
 use std::ffi::c_void;
 use std::fs;
@@ -674,7 +674,10 @@ pub fn apply_update(install_dir: &Path, staged: &StagedUpdate) -> Result<PathBuf
     }
 
     let _ = fs::remove_dir_all(&stage);
-    update_uninstall_display_version(&staged.version);
+    #[cfg(not(test))]
+    crate::core::update_uninstall_display_version(&staged.version);
+    #[cfg(test)]
+    let _ = &staged.version;
     Ok(install_dir.join(BUNDLE_REL_PATHS[0]))
 }
 
@@ -688,10 +691,18 @@ pub fn cleanup_old(install_dir: &Path) {
         let name = name.to_string_lossy();
         if name.starts_with(".update-old-") || name.starts_with(".update-stage-") {
             let path = entry.path();
-            if path.is_dir() {
-                let _ = fs::remove_dir_all(&path);
-            } else {
-                let _ = fs::remove_file(&path);
+            for attempt in 0..10 {
+                let res = if path.is_dir() {
+                    fs::remove_dir_all(&path)
+                } else {
+                    fs::remove_file(&path)
+                };
+                if res.is_ok() || !path.exists() {
+                    break;
+                }
+                if attempt < 9 {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
             }
         }
     }
@@ -1043,5 +1054,28 @@ mod tests {
         // Even if the cancelled thread writes 0 to its own Arc, the new task stays at phase 2.
         old_phase.store(0, Ordering::Relaxed);
         assert_eq!(task.phase(), 2);
+    }
+
+    #[test]
+    fn cleanup_old_removes_staged_and_old_entries_and_preserves_user_files() {
+        let dir = std::env::temp_dir().join(format!("adz-cleanup-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(r".update-old-123\dlls")).unwrap();
+        fs::write(dir.join(r".update-old-123\dlls\old.dll"), b"old").unwrap();
+        fs::create_dir_all(dir.join(".update-stage-456")).unwrap();
+        fs::write(dir.join(r".update-stage-456\new.exe"), b"new").unwrap();
+        fs::write(dir.join(".update-old-file"), b"tmp").unwrap();
+        fs::create_dir_all(dir.join("data")).unwrap();
+        fs::write(dir.join("Anti-Deadzone Manager.exe"), b"app").unwrap();
+        fs::write(dir.join(r"data\settings.json"), b"{}").unwrap();
+
+        cleanup_old(&dir);
+
+        assert!(!dir.join(".update-old-123").exists());
+        assert!(!dir.join(".update-stage-456").exists());
+        assert!(!dir.join(".update-old-file").exists());
+        assert_eq!(fs::read(dir.join("Anti-Deadzone Manager.exe")).unwrap(), b"app");
+        assert_eq!(fs::read(dir.join(r"data\settings.json")).unwrap(), b"{}");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

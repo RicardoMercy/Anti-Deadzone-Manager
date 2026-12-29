@@ -86,6 +86,17 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
+const MSGFLT_ALLOW: u32 = 1;
+
+#[link(name = "user32")]
+extern "system" {
+    fn ChangeWindowMessageFilterEx(
+        hwnd: HWND,
+        message: u32,
+        action: u32,
+        p_change_filter_struct: *mut std::ffi::c_void,
+    ) -> i32;
+}
 
 const DWMWA_CLOAK: u32 = 13;
 const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
@@ -106,6 +117,7 @@ const WM_APP_ANIM_STEP: u32 = WM_APP + 4;
 const WM_APP_STARTUP_DONE: u32 = WM_APP + 5;
 const WM_APP_RESTORE: u32 = WM_APP + 6;
 const WM_APP_UPDATE_EVENT: u32 = WM_APP + 7;
+const WM_APP_QUIT: u32 = WM_APP + 8;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_DISPLAYCHANGE: u32 = 0x007E;
 const WM_CAPTURECHANGED: u32 = 0x0215;
@@ -119,12 +131,11 @@ const TIMER_HDR_DEBOUNCE: usize = 7;
 const TIMER_UPDATE_PROGRESS: usize = 8;
 const TIMER_LOG_COPIED: usize = 9;
 const TIMER_DRAG_SCROLL: usize = 10;
+const TIMER_TRAY_RETRY: usize = 11;
 
 const MENU_TOGGLE: usize = 1002;
 const MENU_MAP: usize = 1003;
-const MENU_STARTUP: usize = 1004;
 const MENU_QUIT: usize = 1005;
-const MENU_RHI_SYNC: usize = 1007;
 const MENU_SETTINGS: usize = 1008;
 const MENU_BULK_UNINSTALL: usize = 1009;
 const MENU_BULK_REMOVE: usize = 1010;
@@ -250,6 +261,7 @@ struct AppState {
     pending_overlay_scale: Option<f32>,
     really_exiting: bool,
     tray_added: bool,
+    tray_retry_left: u8,
 }
 
 thread_local! {
@@ -1485,13 +1497,17 @@ impl AppState {
         self.update_controller_interval();
     }
 
-    fn current_tray_tooltip(&self) -> String {
-        let hotkey = self.bindings.format_action(bindings::PadAction::ToggleOverlay);
+    fn tray_tooltip_for(bindings: &ControllerBindings) -> String {
+        let hotkey = bindings.format_action(bindings::PadAction::ToggleOverlay);
         if hotkey.is_empty() || hotkey == "Unbound" {
             "Anti-Deadzone Manager".to_string()
         } else {
             format!("Anti-Deadzone Manager ({})", hotkey)
         }
+    }
+
+    fn current_tray_tooltip(&self) -> String {
+        Self::tray_tooltip_for(&self.bindings)
     }
 
     fn update_tray_tooltip(&self) {
@@ -1530,7 +1546,8 @@ impl AppState {
             let tip_len = tip.len().min(nid.szTip.len().saturating_sub(1));
             nid.szTip[..tip_len].copy_from_slice(&tip[..tip_len]);
             nid.szTip[nid.szTip.len() - 1] = 0;
-            self.tray_added = Shell_NotifyIconW(NIM_ADD, &nid) != 0;
+            self.tray_added =
+                Shell_NotifyIconW(NIM_ADD, &nid) != 0 || Shell_NotifyIconW(NIM_MODIFY, &nid) != 0;
         }
     }
 
@@ -3285,19 +3302,6 @@ impl AppState {
                 },
                 dialog::MenuItem::separator(),
                 dialog::MenuItem {
-                    label: "Launch on startup".to_string(),
-                    id: MENU_STARTUP,
-                    checked: get_start_with_windows(),
-                    danger_hover: false,
-                },
-                dialog::MenuItem {
-                    label: "Sync with RHI".to_string(),
-                    id: MENU_RHI_SYNC,
-                    checked: is_rhi_sync_enabled(),
-                    danger_hover: false,
-                },
-                dialog::MenuItem::separator(),
-                dialog::MenuItem {
                     label: "Quit".to_string(),
                     id: MENU_QUIT,
                     checked: false,
@@ -3736,6 +3740,24 @@ unsafe fn sync_search_visibility(main_hwnd: HWND, search_hwnd: HWND, visible: bo
 }
 
 unsafe fn show_main_window(hwnd: HWND) {
+    let mut kill_tray_retry = false;
+    APP.with(|cell| {
+        if let Ok(mut opt) = cell.try_borrow_mut() {
+            if let Some(app) = opt.as_mut() {
+                if !app.tray_added {
+                    app.readd_tray_icon();
+                    if app.tray_added {
+                        app.tray_retry_left = 0;
+                        kill_tray_retry = true;
+                        diagnostics::record("tray", "added_on_show");
+                    }
+                }
+            }
+        }
+    });
+    if kill_tray_retry {
+        KillTimer(hwnd, TIMER_TRAY_RETRY);
+    }
     reveal_main_window(hwnd);
     APP.with(|cell| {
         if let Ok(mut opt) = cell.try_borrow_mut() {
@@ -3949,13 +3971,27 @@ unsafe extern "system" fn main_wnd_proc(
 ) -> LRESULT {
     let tb_msg = TASKBAR_CREATED_MSG.load(Ordering::Relaxed);
     if tb_msg != 0 && msg == tb_msg {
+        let mut retry_action = 0i8; // -1 kill, 1 arm
         APP.with(|cell| {
             if let Ok(mut opt) = cell.try_borrow_mut() {
                 if let Some(app) = opt.as_mut() {
                     app.readd_tray_icon();
+                    if app.tray_added {
+                        app.tray_retry_left = 0;
+                        retry_action = -1;
+                        diagnostics::record("tray", "readded_taskbar_created");
+                    } else {
+                        app.tray_retry_left = 10;
+                        retry_action = 1;
+                    }
                 }
             }
         });
+        if retry_action < 0 {
+            KillTimer(hwnd, TIMER_TRAY_RETRY);
+        } else if retry_action > 0 {
+            SetTimer(hwnd, TIMER_TRAY_RETRY, 1500, None);
+        }
         return 0;
     }
     match msg {
@@ -4191,28 +4227,6 @@ unsafe extern "system" fn main_wnd_proc(
                         sync_search_visibility(hwnd, sh, vis);
                     }
                     reveal_main_window(hwnd);
-                }
-                MENU_STARTUP => {
-                    let next = !get_start_with_windows();
-                    if !next && !confirm_disable_startup(hwnd) {
-                        return 0;
-                    }
-                    let hwnd_val = hwnd as usize;
-                    let relaunch = if next { Some(false) } else { None };
-                    set_start_with_windows_async(next, relaunch, move |did_relaunch| unsafe {
-                        PostMessageW(hwnd_val as HWND, WM_APP_STARTUP_DONE, 0, if did_relaunch { 1 } else { 0 });
-                    });
-                    APP.with(|cell| {
-                        if let Ok(opt) = cell.try_borrow() {
-                            if let Some(app) = opt.as_ref() {
-                                app.invalidate_main();
-                            }
-                        }
-                    });
-                }
-                MENU_RHI_SYNC => {
-                    let next = !is_rhi_sync_enabled();
-                    apply_rhi_sync_toggle(hwnd, next);
                 }
                 MENU_QUIT => {
                     APP.with(|cell| {
@@ -5471,6 +5485,17 @@ unsafe extern "system" fn main_wnd_proc(
             handle_update_event(hwnd);
             return 0;
         }
+        WM_APP_QUIT => {
+            APP.with(|cell| {
+                if let Ok(mut opt) = cell.try_borrow_mut() {
+                    if let Some(app) = opt.as_mut() {
+                        app.really_exiting = true;
+                    }
+                }
+            });
+            DestroyWindow(hwnd);
+            return 0;
+        }
         WM_DISPLAYCHANGE => {
             APP.with(|cell| {
                 if let Ok(mut opt) = cell.try_borrow_mut() {
@@ -5915,6 +5940,35 @@ unsafe extern "system" fn main_wnd_proc(
                         }
                     });
                 }
+                TIMER_TRAY_RETRY => {
+                    let mut stop = false;
+                    APP.with(|cell| {
+                        if let Ok(mut opt) = cell.try_borrow_mut() {
+                            if let Some(app) = opt.as_mut() {
+                                if app.tray_added {
+                                    app.tray_retry_left = 0;
+                                    stop = true;
+                                } else {
+                                    app.readd_tray_icon();
+                                    if app.tray_added {
+                                        app.tray_retry_left = 0;
+                                        stop = true;
+                                        diagnostics::record("tray", "added_retry");
+                                    } else {
+                                        app.tray_retry_left = app.tray_retry_left.saturating_sub(1);
+                                        if app.tray_retry_left == 0 {
+                                            stop = true;
+                                            diagnostics::record("tray", "retry_exhausted");
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    });
+                    if stop {
+                        KillTimer(hwnd, TIMER_TRAY_RETRY);
+                    }
+                }
                 TIMER_DRAG_SCROLL => {
                     APP.with(|cell| {
                         if let Ok(mut opt) = cell.try_borrow_mut() {
@@ -6079,6 +6133,7 @@ unsafe extern "system" fn main_wnd_proc(
         WM_DESTROY => {
             KillTimer(hwnd, TIMER_UPDATE_PROGRESS);
             KillTimer(hwnd, TIMER_LOG_COPIED);
+            KillTimer(hwnd, TIMER_TRAY_RETRY);
             RHI_WATCHER_GEN.fetch_add(1, Ordering::SeqCst);
             APP.with(|cell| {
                 if let Ok(mut opt) = cell.try_borrow_mut() {
@@ -6099,14 +6154,12 @@ unsafe extern "system" fn main_wnd_proc(
                             UnhookWinEvent(app.fg_hook);
                             app.fg_hook = std::ptr::null_mut();
                         }
-                        if app.tray_added {
-                            let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
-                            nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-                            nid.hWnd = hwnd;
-                            nid.uID = 1;
-                            Shell_NotifyIconW(NIM_DELETE, &nid);
-                            app.tray_added = false;
-                        }
+                        let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+                        nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+                        nid.hWnd = hwnd;
+                        nid.uID = 1;
+                        Shell_NotifyIconW(NIM_DELETE, &nid);
+                        app.tray_added = false;
                         app.input_block.set_blocked(false);
                         if !app.search_font.is_null() {
                             DeleteObject(app.search_font);
@@ -6635,7 +6688,7 @@ fn main() {
         let mname = to_wide(r"Local\AntiDeadzone_SingleInstance");
         let wait_mutex = std::env::args().any(|a| a.eq_ignore_ascii_case("--wait-mutex"));
         let mut _mutex = std::ptr::null_mut();
-        let max_tries = if wait_mutex { 60 } else { 1 };
+        let max_tries = if wait_mutex { 160 } else { 1 };
         for i in 0..max_tries {
             _mutex = CreateMutexW(std::ptr::null(), 1, mname.as_ptr());
             if windows_sys::Win32::Foundation::GetLastError() != 183 /* ERROR_ALREADY_EXISTS */ {
@@ -6752,6 +6805,12 @@ fn main() {
             0,
             0x0020 /* SWP_FRAMECHANGED */ | 0x0002 /* SWP_NOMOVE */ | 0x0001 /* SWP_NOSIZE */ | SWP_NOZORDER | 0x0010 /* SWP_NOACTIVATE */,
         );
+        // Allow TaskbarCreated & single-instance restore from unelevated Explorer/processes under UIPI.
+        let tb_msg = TASKBAR_CREATED_MSG.load(Ordering::Relaxed);
+        let _ = ChangeWindowMessageFilterEx(main_hwnd, WM_APP_RESTORE, MSGFLT_ALLOW, std::ptr::null_mut());
+        if tb_msg != 0 {
+            let _ = ChangeWindowMessageFilterEx(main_hwnd, tb_msg, MSGFLT_ALLOW, std::ptr::null_mut());
+        }
 
         // Search box EDIT control
         let edit_cls = to_wide("EDIT");
@@ -6821,6 +6880,7 @@ fn main() {
         let mapping = MappingState::new();
         let settings = SettingsState::new();
 
+        let bindings = ControllerBindings::load();
         // Tray icon
         let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
         nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
@@ -6829,12 +6889,10 @@ fn main() {
         nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
         nid.uCallbackMessage = WM_APP_TRAY;
         nid.hIcon = app_icon;
-        let tip = to_wide("Anti-Deadzone Manager (Ctrl + Alt + D)");
+        let tip = to_wide(&AppState::tray_tooltip_for(&bindings));
         let tip_len = tip.len().min(nid.szTip.len().saturating_sub(1));
         nid.szTip[..tip_len].copy_from_slice(&tip[..tip_len]);
         let tray_added = Shell_NotifyIconW(NIM_ADD, &nid) != 0;
-
-        let bindings = ControllerBindings::load();
         let want_default_hk = wants_default_hotkey(&bindings);
         let hotkey_ok = if want_default_hk {
             RegisterHotKey(main_hwnd, HOTKEY_ID, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_D) != 0
@@ -6936,6 +6994,7 @@ fn main() {
             pending_overlay_scale: None,
             really_exiting: false,
             tray_added,
+            tray_retry_left: if tray_added { 0 } else { 30 },
         };
         app.layout_search();
         app.sync_user_hotkey();
@@ -6943,11 +7002,14 @@ fn main() {
         APP.with(|cell| {
             *cell.borrow_mut() = Some(app);
         });
+        if !tray_added {
+            SetTimer(main_hwnd, TIMER_TRAY_RETRY, 1500, None);
+        }
 
         diagnostics::record(
             "startup",
             &format!(
-                "v{APP_VERSION} tray={start_hidden} admin={} dpi={dpi} hotkey_ok={hotkey_ok} rhi_sync={}",
+                "v{APP_VERSION} tray={start_hidden} tray_ok={tray_added} admin={} dpi={dpi} hotkey_ok={hotkey_ok} rhi_sync={}",
                 core::is_process_elevated(),
                 is_rhi_sync_enabled()
             ),
@@ -7039,5 +7101,18 @@ mod main_tests {
         assert_eq!(run(3), vec![3, 2, 1, 0]); // Game not installed first (Beta, Middle) -> installed (Alpha, Zelda)
         assert_eq!(run(4), vec![3, 0, 1, 2]); // Recently played: 500, 300, 100, 0
         assert_eq!(run(5), vec![2, 1, 0, 3]); // Least recent: 0, 100, 300, 500
+    }
+
+    #[test]
+    fn tray_tooltip_reflects_bound_and_unbound_shortcuts() {
+        let def = ControllerBindings::default();
+        let tip_def = AppState::tray_tooltip_for(&def);
+        assert!(tip_def.starts_with("Anti-Deadzone Manager ("), "got: {tip_def}");
+        assert!(tip_def.contains("Ctrl + Alt + D"), "got: {tip_def}");
+
+        let mut unbound = ControllerBindings::default();
+        unbound.toggle_overlay = 0;
+        unbound.set_key(bindings::PadAction::ToggleOverlay, 0);
+        assert_eq!(AppState::tray_tooltip_for(&unbound), "Anti-Deadzone Manager");
     }
 }

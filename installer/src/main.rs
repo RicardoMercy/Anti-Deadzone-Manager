@@ -40,13 +40,13 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowRect, GetWindowTextW, LoadCursorW,
-    LoadIconW, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetWindowLongPtrW,
-    SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
-    ES_AUTOHSCROLL, GWLP_WNDPROC, IDC_ARROW, SWP_NOZORDER, SW_MINIMIZE, SW_SHOW, WM_CHAR, WM_CLOSE,
-    WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_PAINT, WM_SETFONT, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_POPUP,
-    WS_VISIBLE,
+    FindWindowW, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowRect, GetWindowTextW,
+    IsWindow, LoadCursorW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassExW,
+    SendMessageW, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage,
+    CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL, GWLP_WNDPROC, IDC_ARROW, SWP_NOZORDER, SW_MINIMIZE,
+    SW_SHOW, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_SETFONT, WNDCLASSEXW, WS_CHILD,
+    WS_CLIPCHILDREN, WS_POPUP, WS_VISIBLE,
 };
 
 include!(concat!(env!("OUT_DIR"), "/payload_meta.rs"));
@@ -119,6 +119,7 @@ const PATH_CTRL_ID: isize = 3001;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_CAPTURECHANGED: u32 = 0x0215;
 const WM_APP_INSTALL_DONE: u32 = 0x8001;
+const WM_APP_QUIT: u32 = 0x8008;
 
 static INSTALL_RESULT: Mutex<Option<Result<(PathBuf, String), String>>> = Mutex::new(None);
 
@@ -565,6 +566,19 @@ fn perform_install(
 
     let exe_path = dir.join("Anti-Deadzone Manager.exe");
     // Gracefully close any running instance first so the tray icon cleans up and pending settings flush.
+    unsafe {
+        let cls = to_wide("AntiDeadzoneMainWnd");
+        let existing = FindWindowW(cls.as_ptr(), std::ptr::null());
+        if !existing.is_null() {
+            PostMessageW(existing, WM_APP_QUIT, 0, 0);
+            for _ in 0..20 {
+                std::thread::sleep(std::time::Duration::from_millis(40));
+                if IsWindow(existing) == 0 {
+                    break;
+                }
+            }
+        }
+    }
     let exe_esc = exe_path.to_string_lossy().replace('\'', "''");
     let _ = run_ps_hidden(&format!(
         "$procs = Get-Process -Name 'Anti-Deadzone Manager','AntiDeadzone' -ErrorAction SilentlyContinue | \

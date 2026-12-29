@@ -23,7 +23,9 @@ use windows_sys::Win32::System::Registry::{
 use windows_sys::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    FindWindowW, GetForegroundWindow, GetWindowThreadProcessId, IsWindow, PostMessageW,
+};
 
 #[link(name = "advapi32")]
 extern "system" {
@@ -922,6 +924,7 @@ pub fn current_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
+#[cfg_attr(test, allow(dead_code))]
 pub fn update_uninstall_display_version(version: &str) {
     unsafe {
         let mut hkey: HKEY = std::ptr::null_mut();
@@ -3608,6 +3611,23 @@ pub fn perform_full_uninstall(keep_profiles: bool) {
 
     // 1. Stop any other running instances of Anti-Deadzone Manager (exclude current PID).
     let my_pid = std::process::id();
+    unsafe {
+        let cls = to_wide("AntiDeadzoneMainWnd");
+        let existing = FindWindowW(cls.as_ptr(), std::ptr::null());
+        if !existing.is_null() {
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(existing, &mut pid);
+            if pid != 0 && pid != my_pid {
+                PostMessageW(existing, 0x8008 /* WM_APP_QUIT */, 0, 0);
+                for _ in 0..20 {
+                    std::thread::sleep(std::time::Duration::from_millis(40));
+                    if IsWindow(existing) == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
     let stop_ps = format!(
         "Get-Process -Name 'Anti-Deadzone Manager','AntiDeadzone' -ErrorAction SilentlyContinue | \
          Where-Object {{ $_.Id -ne {my_pid} }} | Stop-Process -Force -ErrorAction SilentlyContinue"
