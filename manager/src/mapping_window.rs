@@ -1,6 +1,6 @@
 //! Embedded Controller Mapping page state and painter (rendered directly inside the main window).
 
-use crate::bindings::{pad_mask, ControllerBindings, PadAction};
+use crate::bindings::{pad_mask, ControllerBindings, PadAction, PadStyle};
 use crate::gfx::{theme, Canvas, HAlign, IconKind, RectF, Rgb};
 
 pub const MAP_ROWS: &[(PadAction, &str)] = &[
@@ -245,7 +245,12 @@ impl MappingState {
     }
 
     /// Returns `(bindings_changed, needs_repaint)`.
-    pub fn on_raw_mask(&mut self, mask: u32, bindings: &mut ControllerBindings) -> (bool, bool) {
+    pub fn on_raw_mask(
+        &mut self,
+        mask: u32,
+        bindings: &mut ControllerBindings,
+        pad_style: PadStyle,
+    ) -> (bool, bool) {
         let Some(target) = self.capturing else {
             return (false, false);
         };
@@ -271,7 +276,10 @@ impl MappingState {
                     bindings.double_tap_down_toggle = false;
                     bindings.toggle_overlay = self.captured_combo;
                     bindings.save();
-                    self.hint_text = format!("Saved controller {}!", bindings.format_toggle_pad());
+                    self.hint_text = format!(
+                        "Saved controller {}!",
+                        bindings.format_toggle_pad_styled(pad_style)
+                    );
                 }
                 CaptureTarget::Any(action) => {
                     if action == PadAction::ToggleOverlay {
@@ -280,7 +288,10 @@ impl MappingState {
                     bindings.set_key(action, 0);
                     bindings.set(action, self.captured_combo);
                     bindings.save();
-                    self.hint_text = format!("Saved {}!", bindings.format_action(action));
+                    self.hint_text = format!(
+                        "Saved {}!",
+                        bindings.format_action_styled(action, pad_style)
+                    );
                 }
                 CaptureTarget::ToggleKey => return (false, false),
             }
@@ -386,6 +397,7 @@ impl MappingState {
         h: i32,
         scale: f32,
         bindings: &ControllerBindings,
+        pad_style: PadStyle,
     ) {
         let pad = Self::p(scale, 24);
         c.draw_text(
@@ -536,12 +548,12 @@ impl MappingState {
                 let cap_p = self.capturing == Some(CaptureTarget::TogglePad);
                 let p_txt = if cap_p {
                     if self.captured_combo != 0 {
-                        pad_mask::format(self.captured_combo)
+                        pad_mask::format_styled(self.captured_combo, pad_style)
                     } else {
                         "Hold btn...".to_string()
                     }
                 } else {
-                    bindings.format_toggle_pad()
+                    bindings.format_toggle_pad_styled(pad_style)
                 };
                 draw_pair(
                     pr,
@@ -581,12 +593,12 @@ impl MappingState {
                             ControllerBindings::format_key_chord(&self.captured_keys)
                         }
                     } else if self.captured_combo != 0 {
-                        pad_mask::format(self.captured_combo)
+                        pad_mask::format_styled(self.captured_combo, pad_style)
                     } else {
                         "Hold button/key...".to_string()
                     }
                 } else {
-                    bindings.format_action(*action)
+                    bindings.format_action_styled(*action, pad_style)
                 };
                 let focused = self.focus_id == i as i32 && !self.focused_by_mouse;
                 let bg = if is_cap {
@@ -978,8 +990,8 @@ mod tests {
         let _ = st.activate_id(300, &mut b, false);
         assert_eq!(st.capturing, Some(CaptureTarget::TogglePad));
         assert!(!st.on_key_down_capture(0x41, 0)); // ignores keyboard while capturing pad
-        let _ = st.on_raw_mask(pad_mask::LEFT_SHOULDER | pad_mask::RIGHT_SHOULDER, &mut b);
-        let (changed, _) = st.on_raw_mask(0, &mut b);
+        let _ = st.on_raw_mask(pad_mask::LEFT_SHOULDER | pad_mask::RIGHT_SHOULDER, &mut b, PadStyle::Xbox);
+        let (changed, _) = st.on_raw_mask(0, &mut b, PadStyle::Xbox);
         assert!(changed);
         assert_eq!(b.format_toggle_key(), "Ctrl + Alt + D");
         assert_eq!(b.format_toggle_pad(), "LB + RB");

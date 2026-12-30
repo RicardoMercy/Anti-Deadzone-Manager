@@ -3,7 +3,16 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PadStyle {
+    #[default]
+    Xbox,
+    PlayStation4,
+    PlayStation5,
+}
+
 pub mod pad_mask {
+    use super::PadStyle;
     pub const DPAD_UP: u32 = 0x0001;
     pub const DPAD_DOWN: u32 = 0x0002;
     pub const DPAD_LEFT: u32 = 0x0004;
@@ -44,11 +53,58 @@ pub mod pad_mask {
         (BTN_Y, "Y"),
     ];
 
-    pub fn format(mask: u32) -> String {
+    const PS4_LABELS: &[(u32, &str)] = &[
+        (GUIDE, "PS"),
+        (SHARE, "Touchpad"),
+        (BACK, "Share"),
+        (START, "Options"),
+        (LEFT_SHOULDER, "L1"),
+        (RIGHT_SHOULDER, "R1"),
+        (LT, "L2"),
+        (RT, "R2"),
+        (LEFT_THUMB, "L3"),
+        (RIGHT_THUMB, "R3"),
+        (DPAD_UP, "D-Up"),
+        (DPAD_DOWN, "D-Down"),
+        (DPAD_LEFT, "D-Left"),
+        (DPAD_RIGHT, "D-Right"),
+        (BTN_A, "✕"),
+        (BTN_B, "○"),
+        (BTN_X, "☐"),
+        (BTN_Y, "△"),
+    ];
+
+    const PS5_LABELS: &[(u32, &str)] = &[
+        (GUIDE, "PS"),
+        (SHARE, "Touchpad"),
+        (BACK, "Create"),
+        (START, "Options"),
+        (LEFT_SHOULDER, "L1"),
+        (RIGHT_SHOULDER, "R1"),
+        (LT, "L2"),
+        (RT, "R2"),
+        (LEFT_THUMB, "L3"),
+        (RIGHT_THUMB, "R3"),
+        (DPAD_UP, "D-Up"),
+        (DPAD_DOWN, "D-Down"),
+        (DPAD_LEFT, "D-Left"),
+        (DPAD_RIGHT, "D-Right"),
+        (BTN_A, "✕"),
+        (BTN_B, "○"),
+        (BTN_X, "☐"),
+        (BTN_Y, "△"),
+    ];
+
+    pub fn format_styled(mask: u32, style: PadStyle) -> String {
         if mask == 0 {
             return "Unbound".to_string();
         }
-        let parts: Vec<&str> = LABELS
+        let table = match style {
+            PadStyle::Xbox => LABELS,
+            PadStyle::PlayStation4 => PS4_LABELS,
+            PadStyle::PlayStation5 => PS5_LABELS,
+        };
+        let parts: Vec<&str> = table
             .iter()
             .filter(|(bit, _)| (mask & bit) != 0)
             .map(|(_, label)| *label)
@@ -58,6 +114,11 @@ pub mod pad_mask {
         } else {
             parts.join(" + ")
         }
+    }
+
+    #[cfg(test)]
+    pub fn format(mask: u32) -> String {
+        format_styled(mask, PadStyle::Xbox)
     }
 
     pub fn pop_count(mask: u32) -> u32 {
@@ -414,18 +475,23 @@ impl ControllerBindings {
         }
     }
 
-    pub fn format_toggle_pad(&self) -> String {
+    pub fn format_toggle_pad_styled(&self, style: PadStyle) -> String {
         if self.double_tap_down_toggle {
             "D-Down ×2".to_string()
         } else {
-            pad_mask::format(self.toggle_overlay)
+            pad_mask::format_styled(self.toggle_overlay, style)
         }
     }
 
-    pub fn format_action(&self, a: PadAction) -> String {
+    #[cfg(test)]
+    pub fn format_toggle_pad(&self) -> String {
+        self.format_toggle_pad_styled(PadStyle::Xbox)
+    }
+
+    pub fn format_action_styled(&self, a: PadAction, style: PadStyle) -> String {
         if a == PadAction::ToggleOverlay {
             let k = self.format_toggle_key();
-            let p = self.format_toggle_pad();
+            let p = self.format_toggle_pad_styled(style);
             return match (k == "Unbound", p == "Unbound") {
                 (false, false) => format!("{k} / {p}"),
                 (false, true) => k,
@@ -436,7 +502,11 @@ impl ControllerBindings {
         if !ch.is_empty() {
             return Self::format_key_chord(&ch);
         }
-        pad_mask::format(self.get(a))
+        pad_mask::format_styled(self.get(a), style)
+    }
+
+    pub fn format_action(&self, a: PadAction) -> String {
+        self.format_action_styled(a, PadStyle::Xbox)
     }
 
     pub fn load() -> Self {
@@ -519,5 +589,25 @@ mod tests {
         let mut b3 = b2;
         b3.set_key(PadAction::ResetSlider, 0x08);
         assert_eq!(b3.format_action(PadAction::ResetSlider), "Backspace");
+    }
+
+    #[test]
+    fn formats_playstation_labels_for_ps4_and_ps5() {
+        let d = ControllerBindings::default();
+        assert_eq!(d.format_action_styled(PadAction::SelectButton, PadStyle::PlayStation5), "✕");
+        assert_eq!(d.format_action_styled(PadAction::CloseOverlay, PadStyle::PlayStation5), "○");
+        assert_eq!(d.format_action_styled(PadAction::ResetSlider, PadStyle::PlayStation5), "☐");
+        assert_eq!(d.format_action_styled(PadAction::ResetPosition, PadStyle::PlayStation5), "△");
+        assert_eq!(d.format_action_styled(PadAction::JumpMinus, PadStyle::PlayStation5), "L1");
+        assert_eq!(d.format_action_styled(PadAction::JumpPlus, PadStyle::PlayStation5), "R1");
+        assert_eq!(d.format_action_styled(PadAction::FineMinus, PadStyle::PlayStation5), "L2");
+        assert_eq!(d.format_action_styled(PadAction::FinePlus, PadStyle::PlayStation5), "R2");
+        assert_eq!(pad_mask::format_styled(pad_mask::BACK, PadStyle::PlayStation4), "Share");
+        assert_eq!(pad_mask::format_styled(pad_mask::BACK, PadStyle::PlayStation5), "Create");
+        assert_eq!(pad_mask::format_styled(pad_mask::START, PadStyle::PlayStation5), "Options");
+        assert_eq!(
+            pad_mask::format_styled(pad_mask::GUIDE | pad_mask::SHARE, PadStyle::PlayStation5),
+            "PS + Touchpad"
+        );
     }
 }

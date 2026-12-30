@@ -1,4 +1,4 @@
-use crate::bindings::ControllerBindings;
+use crate::bindings::{ControllerBindings, PadStyle};
 use crate::core::{data_dir, AntiDeadzoneSettings, GameEntry};
 use crate::gfx::{theme, Canvas, HAlign, IconKind, RectF, Rgb};
 use serde::{Deserialize, Serialize};
@@ -71,6 +71,7 @@ pub struct OverlayState {
     pub move_mode: bool,
     pub mouse_enabled: bool, // false for in-game overlay (controller-only + click-through)
     pub hdr_nits: f32,
+    pub pad_style: PadStyle,
 
     hover_slider: i32,
     drag_slider: i32,
@@ -140,6 +141,7 @@ impl OverlayState {
             move_mode: false,
             mouse_enabled: true,
             hdr_nits: crate::core::load_hdr_nits(),
+            pad_style: PadStyle::Xbox,
             hover_slider: -1,
             drag_slider: -1,
             hover_btn: -1,
@@ -1547,116 +1549,7 @@ impl OverlayState {
         }
 
         // Bottom hint bar
-        let toggle = bindings.format_action(crate::bindings::PadAction::ToggleOverlay);
-        let select = bindings.format_action(crate::bindings::PadAction::SelectButton);
-        let back = bindings.format_action(crate::bindings::PadAction::CloseOverlay);
-        let rst_pos = bindings.format_action(crate::bindings::PadAction::ResetPosition);
-
-        let (hint_text, hint_col) = if self.move_mode {
-            let txt = if rst_pos != "Unbound" {
-                format!(
-                    "Move mode  |  Stick/D-pad Move  |  {} Reset pos  |  {} / {} Lock & save",
-                    rst_pos, select, back
-                )
-            } else {
-                format!(
-                    "Move mode   |   Stick or D-pad Move   |   {} / {} Lock & save",
-                    select, back
-                )
-            };
-            (txt, theme::ACCENT)
-        } else if self.focus_index < 0 {
-            (
-                format!("▲/▼ Select   |   {} / {} Close", back, toggle),
-                theme::TEXT_DIM,
-            )
-        } else if self.focus_index == 5 {
-            let txt = if self.focused_by_mouse {
-                "Click left/right or Scroll ±5%   |   Right-click Reset (100%)".to_string()
-            } else if rst_pos != "Unbound" {
-                format!(
-                    "◄/► Select  |  {}/{} ±10% (hold)  |  {}/{} ±5%  |  {} Reset (100%)",
-                    bindings.format_action(crate::bindings::PadAction::JumpMinus),
-                    bindings.format_action(crate::bindings::PadAction::JumpPlus),
-                    bindings.format_action(crate::bindings::PadAction::FineMinus),
-                    bindings.format_action(crate::bindings::PadAction::FinePlus),
-                    rst_pos
-                )
-            } else {
-                format!(
-                    "◄/► Select   |   {}/{} ±10% (hold)   |   {}/{} ±5%",
-                    bindings.format_action(crate::bindings::PadAction::JumpMinus),
-                    bindings.format_action(crate::bindings::PadAction::JumpPlus),
-                    bindings.format_action(crate::bindings::PadAction::FineMinus),
-                    bindings.format_action(crate::bindings::PadAction::FinePlus),
-                )
-            };
-            (txt, theme::TEXT_DIM)
-        } else if self.focus_index == 6 {
-            let txt = if rst_pos != "Unbound" {
-                format!(
-                    "◄/► Select  |  {}/{} ±10 (hold)  |  {}/{} ±1 nit  |  {} Reset (203)",
-                    bindings.format_action(crate::bindings::PadAction::JumpMinus),
-                    bindings.format_action(crate::bindings::PadAction::JumpPlus),
-                    bindings.format_action(crate::bindings::PadAction::FineMinus),
-                    bindings.format_action(crate::bindings::PadAction::FinePlus),
-                    rst_pos
-                )
-            } else {
-                format!(
-                    "◄/► Select   |   {}/{} ±10 (hold)   |   {}/{} ±1 nit",
-                    bindings.format_action(crate::bindings::PadAction::JumpMinus),
-                    bindings.format_action(crate::bindings::PadAction::JumpPlus),
-                    bindings.format_action(crate::bindings::PadAction::FineMinus),
-                    bindings.format_action(crate::bindings::PadAction::FinePlus),
-                )
-            };
-            (txt, theme::TEXT_DIM)
-        } else if self.focus_index == 8 {
-            (
-                format!(
-                    "◄/► Select   |   {} Undo reset   |   ▼ Sliders   |   {} / {} Close",
-                    select, back, toggle
-                ),
-                theme::TEXT_DIM,
-            )
-        } else if self.focus_index == 4 {
-            let txt = if rst_pos != "Unbound" {
-                format!(
-                    "◄/► Select  |  {} Move  |  {} Reset pos  |  ▼ Sliders  |  {} / {} Close",
-                    select, rst_pos, back, toggle
-                )
-            } else {
-                format!(
-                    "◄/► Select  |  {} Move  |  ▼ Sliders  |  {} / {} Close",
-                    select, back, toggle
-                )
-            };
-            (txt, theme::TEXT_DIM)
-        } else {
-            let rst = bindings.format_action(crate::bindings::PadAction::ResetSlider);
-            let hint = if rst != "Unbound" {
-                format!(
-                    "▲/▼ Row  |  ◄/► Adjust  |  {}/{} ±5%  |  {}/{} ±0.1%  |  {} Reset all  |  {} Close",
-                    bindings.format_action(crate::bindings::PadAction::JumpMinus),
-                    bindings.format_action(crate::bindings::PadAction::JumpPlus),
-                    bindings.format_action(crate::bindings::PadAction::FineMinus),
-                    bindings.format_action(crate::bindings::PadAction::FinePlus),
-                    rst,
-                    back
-                )
-            } else {
-                format!(
-                    "▲/▼ Row   |   ◄/► Adjust   |   {}/{} ±5%   |   {}/{} ±0.1%   |   {} Close",
-                    bindings.format_action(crate::bindings::PadAction::JumpMinus),
-                    bindings.format_action(crate::bindings::PadAction::JumpPlus),
-                    bindings.format_action(crate::bindings::PadAction::FineMinus),
-                    bindings.format_action(crate::bindings::PadAction::FinePlus),
-                    back
-                )
-            };
-            (hint, theme::TEXT_DIM)
-        };
+        let (hint_text, hint_col) = self.footer_hint(bindings);
         c.draw_text(
             &hint_text,
             RectF::new(self.p(16), self.p(155), (self.width - self.pi(32)) as f32, self.p(22)),
@@ -1699,6 +1592,120 @@ impl OverlayState {
             c.draw_round_rect(tip, self.p(5), theme::BTN_FOCUS_BORDER, 1.0);
             let txt = format!("{} nits", self.hdr_nits.round() as i32);
             c.draw_text(&txt, tip, self.pt(7.75), true, theme::TEXT, HAlign::Center, false);
+        }
+    }
+
+    pub(crate) fn footer_hint(&self, bindings: &ControllerBindings) -> (String, Rgb) {
+        let style = self.pad_style;
+        let toggle = bindings.format_action_styled(crate::bindings::PadAction::ToggleOverlay, style);
+        let select = bindings.format_action_styled(crate::bindings::PadAction::SelectButton, style);
+        let back = bindings.format_action_styled(crate::bindings::PadAction::CloseOverlay, style);
+        let rst_pos = bindings.format_action_styled(crate::bindings::PadAction::ResetPosition, style);
+
+        if self.move_mode {
+            let txt = if rst_pos != "Unbound" {
+                format!(
+                    "Move mode  |  Stick/D-pad Move  |  {} Reset pos  |  {} / {} Lock & save",
+                    rst_pos, select, back
+                )
+            } else {
+                format!(
+                    "Move mode   |   Stick or D-pad Move   |   {} / {} Lock & save",
+                    select, back
+                )
+            };
+            (txt, theme::ACCENT)
+        } else if self.focus_index < 0 {
+            (
+                format!("▲/▼ Select   |   {} / {} Close", back, toggle),
+                theme::TEXT_DIM,
+            )
+        } else if self.focus_index == 5 {
+            let txt = if self.focused_by_mouse {
+                "Click left/right or Scroll ±5%   |   Right-click Reset (100%)".to_string()
+            } else if rst_pos != "Unbound" {
+                format!(
+                    "◄/► Select  |  {}/{} ±10% (hold)  |  {}/{} ±5%  |  {} Reset (100%)",
+                    bindings.format_action_styled(crate::bindings::PadAction::JumpMinus, style),
+                    bindings.format_action_styled(crate::bindings::PadAction::JumpPlus, style),
+                    bindings.format_action_styled(crate::bindings::PadAction::FineMinus, style),
+                    bindings.format_action_styled(crate::bindings::PadAction::FinePlus, style),
+                    rst_pos
+                )
+            } else {
+                format!(
+                    "◄/► Select   |   {}/{} ±10% (hold)   |   {}/{} ±5%",
+                    bindings.format_action_styled(crate::bindings::PadAction::JumpMinus, style),
+                    bindings.format_action_styled(crate::bindings::PadAction::JumpPlus, style),
+                    bindings.format_action_styled(crate::bindings::PadAction::FineMinus, style),
+                    bindings.format_action_styled(crate::bindings::PadAction::FinePlus, style),
+                )
+            };
+            (txt, theme::TEXT_DIM)
+        } else if self.focus_index == 6 {
+            let txt = if rst_pos != "Unbound" {
+                format!(
+                    "◄/► Select  |  {}/{} ±10 (hold)  |  {}/{} ±1 nit  |  {} Reset (203)",
+                    bindings.format_action_styled(crate::bindings::PadAction::JumpMinus, style),
+                    bindings.format_action_styled(crate::bindings::PadAction::JumpPlus, style),
+                    bindings.format_action_styled(crate::bindings::PadAction::FineMinus, style),
+                    bindings.format_action_styled(crate::bindings::PadAction::FinePlus, style),
+                    rst_pos
+                )
+            } else {
+                format!(
+                    "◄/► Select   |   {}/{} ±10 (hold)   |   {}/{} ±1 nit",
+                    bindings.format_action_styled(crate::bindings::PadAction::JumpMinus, style),
+                    bindings.format_action_styled(crate::bindings::PadAction::JumpPlus, style),
+                    bindings.format_action_styled(crate::bindings::PadAction::FineMinus, style),
+                    bindings.format_action_styled(crate::bindings::PadAction::FinePlus, style),
+                )
+            };
+            (txt, theme::TEXT_DIM)
+        } else if self.focus_index == 8 {
+            (
+                format!(
+                    "◄/► Select   |   {} Undo reset   |   ▼ Sliders   |   {} / {} Close",
+                    select, back, toggle
+                ),
+                theme::TEXT_DIM,
+            )
+        } else if self.focus_index == 4 {
+            let txt = if rst_pos != "Unbound" {
+                format!(
+                    "◄/► Select  |  {} Move  |  {} Reset pos  |  ▼ Sliders  |  {} / {} Close",
+                    select, rst_pos, back, toggle
+                )
+            } else {
+                format!(
+                    "◄/► Select  |  {} Move  |  ▼ Sliders  |  {} / {} Close",
+                    select, back, toggle
+                )
+            };
+            (txt, theme::TEXT_DIM)
+        } else {
+            let rst = bindings.format_action_styled(crate::bindings::PadAction::ResetSlider, style);
+            let hint = if rst != "Unbound" {
+                format!(
+                    "▲/▼ Row  |  ◄/► Adjust  |  {}/{} ±5%  |  {}/{} ±0.1%  |  {} Reset all  |  {} Close",
+                    bindings.format_action_styled(crate::bindings::PadAction::JumpMinus, style),
+                    bindings.format_action_styled(crate::bindings::PadAction::JumpPlus, style),
+                    bindings.format_action_styled(crate::bindings::PadAction::FineMinus, style),
+                    bindings.format_action_styled(crate::bindings::PadAction::FinePlus, style),
+                    rst,
+                    back
+                )
+            } else {
+                format!(
+                    "▲/▼ Row   |   ◄/► Adjust   |   {}/{} ±5%   |   {}/{} ±0.1%   |   {} Close",
+                    bindings.format_action_styled(crate::bindings::PadAction::JumpMinus, style),
+                    bindings.format_action_styled(crate::bindings::PadAction::JumpPlus, style),
+                    bindings.format_action_styled(crate::bindings::PadAction::FineMinus, style),
+                    bindings.format_action_styled(crate::bindings::PadAction::FinePlus, style),
+                    back
+                )
+            };
+            (hint, theme::TEXT_DIM)
         }
     }
 
@@ -2439,5 +2446,29 @@ mod tests {
         ov.visible = true;
         ov.hide_animated();
         assert!(!ov.pending_resize);
+    }
+
+    #[test]
+    fn footer_hint_uses_playstation_glyphs() {
+        let b = ControllerBindings::default();
+        let mut ov = OverlayState::new(1.0);
+        ov.pad_style = PadStyle::PlayStation5;
+        ov.focus_index = 0;
+        let (slider_hint, _) = ov.footer_hint(&b);
+        assert!(slider_hint.contains("L1/R1"));
+        assert!(slider_hint.contains("L2/R2"));
+        assert!(slider_hint.contains("☐ Reset all"));
+        assert!(slider_hint.contains("○ Close"));
+
+        ov.focus_index = 4;
+        let (move_btn_hint, _) = ov.footer_hint(&b);
+        assert!(move_btn_hint.contains("✕ Move"));
+        assert!(move_btn_hint.contains("△ Reset pos"));
+        assert!(move_btn_hint.contains("○ /"));
+
+        ov.move_mode = true;
+        let (mm_hint, _) = ov.footer_hint(&b);
+        assert!(mm_hint.contains("✕ / ○ Lock & save"));
+        assert!(mm_hint.contains("△ Reset pos"));
     }
 }

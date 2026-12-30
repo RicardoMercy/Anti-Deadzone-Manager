@@ -10,6 +10,7 @@ mod gfx;
 mod hdr_overlay;
 mod mapping_window;
 mod overlay_window;
+mod ps_pad;
 mod search;
 mod settings_window;
 mod updater;
@@ -1498,7 +1499,14 @@ impl AppState {
     }
 
     fn tray_tooltip_for(bindings: &ControllerBindings) -> String {
-        let hotkey = bindings.format_action(bindings::PadAction::ToggleOverlay);
+        Self::tray_tooltip_for_style(bindings, bindings::PadStyle::Xbox)
+    }
+
+    fn tray_tooltip_for_style(
+        bindings: &ControllerBindings,
+        style: bindings::PadStyle,
+    ) -> String {
+        let hotkey = bindings.format_action_styled(bindings::PadAction::ToggleOverlay, style);
         if hotkey.is_empty() || hotkey == "Unbound" {
             "Anti-Deadzone Manager".to_string()
         } else {
@@ -1507,7 +1515,7 @@ impl AppState {
     }
 
     fn current_tray_tooltip(&self) -> String {
-        Self::tray_tooltip_for(&self.bindings)
+        Self::tray_tooltip_for_style(&self.bindings, self.controller.active_style())
     }
 
     fn update_tray_tooltip(&self) {
@@ -2188,6 +2196,14 @@ impl AppState {
         } else {
             60
         };
+        let want_hid = want != 0
+            && (self.overlay.visible
+                || self.controller.is_capturing
+                || self.capturing_toggle.is_some()
+                || self.release_ab_guard
+                || self.main_is_focused()
+                || need_pad_poll);
+        self.controller.set_hid_active(want_hid);
         if want != self.ctrl_interval_ms {
             self.ctrl_interval_ms = want;
             unsafe {
@@ -2628,7 +2644,14 @@ impl AppState {
                     false,
                 );
                 self.mapping
-                    .paint_body(&c, self.width, self.height, self.scale, &self.bindings);
+                    .paint_body(
+                        &c,
+                        self.width,
+                        self.height,
+                        self.scale,
+                        &self.bindings,
+                        self.controller.active_style(),
+                    );
             }
             unsafe {
                 BitBlt(target_dc, 0, 0, self.width, self.height, c.mem_dc, 0, 0, SRCCOPY);
@@ -2669,14 +2692,15 @@ impl AppState {
             let k = self.bindings.format_toggle_key();
             if k == "Unbound" { "—".to_string() } else { k }
         };
+        let pad_style = self.controller.active_style();
         let pad_txt = if cap_pad {
             if self.cap_combo != 0 {
-                bindings::pad_mask::format(self.cap_combo)
+                bindings::pad_mask::format_styled(self.cap_combo, pad_style)
             } else {
                 "Hold btn...".to_string()
             }
         } else {
-            let p = self.bindings.format_toggle_pad();
+            let p = self.bindings.format_toggle_pad_styled(pad_style);
             if p == "Unbound" { "—".to_string() } else { p }
         };
 
@@ -3270,7 +3294,10 @@ impl AppState {
                     .ok()
                     .and_then(|opt| {
                         opt.as_ref().map(|app| {
-                            app.bindings.format_action(bindings::PadAction::ToggleOverlay)
+                            app.bindings.format_action_styled(
+                                bindings::PadAction::ToggleOverlay,
+                                app.controller.active_style(),
+                            )
                         })
                     })
             })
@@ -5552,6 +5579,16 @@ unsafe extern "system" fn main_wnd_proc(
                             &app.bindings,
                             app.overlay.visible || main_focused,
                         );
+                        if app.controller.take_style_changed() {
+                            app.overlay.pad_style = app.controller.active_style();
+                            if app.overlay.visible {
+                                app.overlay.invalidate();
+                            }
+                            if main_focused {
+                                app.invalidate_main();
+                            }
+                            app.update_tray_tooltip();
+                        }
                         for ev in events {
                             match ev {
                                 ControllerEvent::RawMaskSampled(m) => {
@@ -5559,7 +5596,11 @@ unsafe extern "system" fn main_wnd_proc(
                                         app.on_toggle_raw_mask(m);
                                     } else {
                                         let (changed, repaint) =
-                                            app.mapping.on_raw_mask(m, &mut app.bindings);
+                                            app.mapping.on_raw_mask(
+                                                m,
+                                                &mut app.bindings,
+                                                app.controller.active_style(),
+                                            );
                                         if changed {
                                             app.sync_user_hotkey();
                                         }

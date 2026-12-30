@@ -1,5 +1,6 @@
-use crate::bindings::{pad_mask, ControllerBindings, PadAction};
+use crate::bindings::{pad_mask, ControllerBindings, PadAction, PadStyle};
 use crate::core::to_wide;
+use crate::ps_pad::{PsModel, PsPadReader};
 use std::collections::HashSet;
 use std::time::Instant;
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
@@ -46,6 +47,11 @@ pub enum ControllerEvent {
 pub struct ControllerNav {
     get_state_ex: Option<FnGetStateEx>,
     get_state: Option<FnGetStateEx>,
+    ps_reader: PsPadReader,
+    last_ps_packet: u32,
+    active_style: PadStyle,
+    style_changed: bool,
+    last_source_ps: bool,
     last_slot: Option<u32>,
     last_packet: u32,
     last_probe: Instant,
@@ -74,9 +80,53 @@ pub struct ControllerNav {
     pub use_os_toggle_hotkey: bool,
 }
 
+fn choose_pad_source(
+    xi: Option<XInputStateEx>,
+    xi_active: bool,
+    ps: Option<(XInputStateEx, PsModel)>,
+    ps_active: bool,
+    last_source_ps: bool,
+    current_style: PadStyle,
+) -> (Option<XInputStateEx>, bool, PadStyle) {
+    match (xi, ps) {
+        (Some(x), None) => (Some(x), false, PadStyle::Xbox),
+        (None, Some((p, model))) => (Some(p), true, model.to_pad_style()),
+        (None, None) => (None, false, current_style),
+        (Some(x), Some((p, model))) => {
+            if xi_active && ps_active {
+                // DS4Windows / Steam Input mirrors physical Sony input onto XInput: prefer XInput to prevent double-input.
+                (Some(x), false, PadStyle::Xbox)
+            } else if ps_active {
+                (Some(p), true, model.to_pad_style())
+            } else if xi_active {
+                (Some(x), false, PadStyle::Xbox)
+            } else if last_source_ps {
+                (Some(p), true, model.to_pad_style())
+            } else {
+                (Some(x), false, PadStyle::Xbox)
+            }
+        }
+    }
+}
+
 impl ControllerNav {
     pub fn last_mask(&self) -> u32 {
         self.prev_mask
+    }
+    pub fn active_style(&self) -> PadStyle {
+        self.active_style
+    }
+    pub fn take_style_changed(&mut self) -> bool {
+        std::mem::take(&mut self.style_changed)
+    }
+    pub fn set_hid_active(&mut self, active: bool) {
+        self.ps_reader.set_active(active);
+    }
+    fn set_style(&mut self, style: PadStyle) {
+        if style != self.active_style {
+            self.active_style = style;
+            self.style_changed = true;
+        }
     }
     pub fn new() -> Self {
         let (get_state_ex, get_state) = unsafe {
@@ -96,6 +146,11 @@ impl ControllerNav {
         Self {
             get_state_ex,
             get_state,
+            ps_reader: PsPadReader::new(),
+            last_ps_packet: 0,
+            active_style: PadStyle::Xbox,
+            style_changed: false,
+            last_source_ps: false,
             last_slot: None,
             last_packet: 0,
             last_probe: now - std::time::Duration::from_secs(2),
@@ -125,7 +180,7 @@ impl ControllerNav {
         }
     }
 
-    fn read_state(&mut self) -> Option<XInputStateEx> {
+    fn read_xinput_state(&mut self) -> Option<XInputStateEx> {
         let mut st = XInputStateEx::default();
         let read_slot = |slot: u32, st: &mut XInputStateEx| -> bool {
             unsafe {
@@ -214,6 +269,42 @@ impl ControllerNav {
             return Some(st);
         }
         None
+    }
+
+    fn is_state_active(st: &XInputStateEx, pkt_changed: bool) -> bool {
+        pkt_changed
+            || st.gamepad.buttons != 0
+            || st.gamepad.left_trigger > 160
+            || st.gamepad.right_trigger > 160
+            || st.gamepad.thumb_lx.unsigned_abs() > 8000
+            || st.gamepad.thumb_ly.unsigned_abs() > 8000
+            || st.gamepad.thumb_rx.unsigned_abs() > 8000
+            || st.gamepad.thumb_ry.unsigned_abs() > 8000
+    }
+
+    fn read_state(&mut self) -> Option<XInputStateEx> {
+        let prev_xi_pkt = self.last_packet;
+        let xi = self.read_xinput_state();
+        let xi_pkt_changed = xi.as_ref().is_some_and(|s| s.packet_number != prev_xi_pkt);
+        let ps = self.ps_reader.read_state(self.is_capturing);
+        let ps_pkt_changed = ps.as_ref().is_some_and(|(s, _)| s.packet_number != self.last_ps_packet);
+        if let Some((ref ps_st, _)) = ps {
+            self.last_ps_packet = ps_st.packet_number;
+        }
+        let xi_active = xi.as_ref().is_some_and(|s| Self::is_state_active(s, xi_pkt_changed));
+        let ps_active = ps.as_ref().is_some_and(|(s, _)| Self::is_state_active(s, ps_pkt_changed));
+
+        let (chosen, use_ps, style) = choose_pad_source(
+            xi,
+            xi_active,
+            ps,
+            ps_active,
+            self.last_source_ps,
+            self.active_style,
+        );
+        self.last_source_ps = use_ps;
+        self.set_style(style);
+        chosen
     }
 
     pub fn poll(&mut self, bindings: &ControllerBindings, overlay_open: bool) -> Vec<ControllerEvent> {
@@ -931,5 +1022,66 @@ mod tests {
         nav.is_on_resize_btn = false;
         let evs = nav.poll_input(&bindings, true, pad_with(pad_mask::RIGHT_SHOULDER as u16, 0), |_| false);
         assert!(evs.is_empty());
+    }
+
+    #[test]
+    fn choose_pad_source_switches_and_avoids_ds4windows_double_input() {
+        let mut xi = XInputStateEx::default();
+        xi.gamepad.buttons = pad_mask::BTN_A as u16;
+        let mut ps = XInputStateEx::default();
+        ps.gamepad.buttons = pad_mask::BTN_B as u16;
+
+        // XInput only -> Xbox
+        let (st, is_ps, style) = choose_pad_source(Some(xi), false, None, false, true, PadStyle::PlayStation5);
+        assert_eq!(st.unwrap().gamepad.buttons, pad_mask::BTN_A as u16);
+        assert!(!is_ps);
+        assert_eq!(style, PadStyle::Xbox);
+
+        // DualSense only -> PS5
+        let (st, is_ps, style) = choose_pad_source(None, false, Some((ps, PsModel::DualSense)), false, false, PadStyle::Xbox);
+        assert_eq!(st.unwrap().gamepad.buttons, pad_mask::BTN_B as u16);
+        assert!(is_ps);
+        assert_eq!(style, PadStyle::PlayStation5);
+
+        // DS4 only -> PS4
+        let (_, is_ps, style) = choose_pad_source(None, false, Some((ps, PsModel::DualShock4)), false, false, PadStyle::Xbox);
+        assert!(is_ps);
+        assert_eq!(style, PadStyle::PlayStation4);
+
+        // Both connected, only PS active -> switch to PS5
+        let (st, is_ps, style) = choose_pad_source(
+            Some(XInputStateEx::default()), false,
+            Some((ps, PsModel::DualSense)), true,
+            false, PadStyle::Xbox,
+        );
+        assert_eq!(st.unwrap().gamepad.buttons, pad_mask::BTN_B as u16);
+        assert!(is_ps);
+        assert_eq!(style, PadStyle::PlayStation5);
+
+        // Both connected, only Xbox active -> switch back to Xbox
+        let (st, is_ps, style) = choose_pad_source(
+            Some(xi), true,
+            Some((XInputStateEx::default(), PsModel::DualSense)), false,
+            true, PadStyle::PlayStation5,
+        );
+        assert_eq!(st.unwrap().gamepad.buttons, pad_mask::BTN_A as u16);
+        assert!(!is_ps);
+        assert_eq!(style, PadStyle::Xbox);
+
+        // Both active simultaneously (e.g. DS4Windows / Steam Input) -> prefer XInput (no double-input)
+        let (st, is_ps, style) = choose_pad_source(
+            Some(xi), true,
+            Some((ps, PsModel::DualSense)), true,
+            true, PadStyle::PlayStation5,
+        );
+        assert_eq!(st.unwrap().gamepad.buttons, pad_mask::BTN_A as u16);
+        assert!(!is_ps);
+        assert_eq!(style, PadStyle::Xbox);
+
+        // Neither connected -> retain current style (no flicker during transient reconnect)
+        let (st, is_ps, style) = choose_pad_source(None, false, None, false, true, PadStyle::PlayStation5);
+        assert!(st.is_none());
+        assert!(!is_ps);
+        assert_eq!(style, PadStyle::PlayStation5);
     }
 }

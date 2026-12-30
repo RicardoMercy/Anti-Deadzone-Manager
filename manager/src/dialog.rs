@@ -78,15 +78,21 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_CAPTURECHANGED: u32 = 0x0215;
 
 fn poll_pad_buttons(get_state: Option<FnXInputGetState>) -> (u16, bool) {
-    let Some(f) = get_state else { return (0, false) };
-    let mut st = DlgXInputState::default();
     let mut combined = 0u16;
     let mut any = false;
-    for slot in 0..4u32 {
-        if unsafe { f(slot, &mut st) } == 0 {
-            any = true;
-            combined |= st.gamepad.buttons;
+    if let Some(f) = get_state {
+        let mut st = DlgXInputState::default();
+        for slot in 0..4u32 {
+            if unsafe { f(slot, &mut st) } == 0 {
+                any = true;
+                combined |= st.gamepad.buttons;
+            }
         }
+    }
+    let (ps_btns, ps_conn) = crate::ps_pad::latest_modal_buttons();
+    if ps_conn {
+        any = true;
+        combined |= ps_btns;
     }
     (combined, any)
 }
