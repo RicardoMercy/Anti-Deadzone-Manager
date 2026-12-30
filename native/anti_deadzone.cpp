@@ -692,6 +692,22 @@ static void TransformGamepad(ADZ_XINPUT_GAMEPAD* gp) {
 
 // --- Exported XInput functions ---
 
+static INIT_ONCE g_dsoundFallbackInit = INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK LoadDSoundGuidsFallback(PINIT_ONCE, PVOID, PVOID*) {
+    if (!g_pGetDSoundGuids) {
+        wchar_t sysDir[MAX_PATH] = {};
+        if (GetSystemDirectoryW(sysDir, MAX_PATH) > 0) {
+            wchar_t p910[MAX_PATH] = {};
+            _snwprintf_s(p910, _countof(p910), _TRUNCATE, L"%s\\xinput9_1_0.dll", sysDir);
+            HMODULE h910 = LoadLibraryW(p910);
+            if (h910) {
+                g_pGetDSoundGuids = (PFN_XInputGetDSoundAudioDeviceGuids)ResolveExportDirect(h910, "XInputGetDSoundAudioDeviceGuids");
+            }
+        }
+    }
+    return TRUE;
+}
+
 extern "C" {
 
 // Also guard against same-thread re-entrancy in case an overlay inline-hooks the real XInput DLL.
@@ -728,6 +744,9 @@ void WINAPI XInputEnable(BOOL enable) {
 
 DWORD WINAPI XInputGetDSoundAudioDeviceGuids(DWORD dwUserIndex, void* pDSoundRenderGuid, void* pDSoundCaptureGuid) {
     EnsureInitialized();
+    if (!g_pGetDSoundGuids) {
+        InitOnceExecuteOnce(&g_dsoundFallbackInit, LoadDSoundGuidsFallback, NULL, NULL);
+    }
     if (!g_pGetDSoundGuids) return ERROR_DEVICE_NOT_CONNECTED;
     return g_pGetDSoundGuids(dwUserIndex, pDSoundRenderGuid, pDSoundCaptureGuid);
 }

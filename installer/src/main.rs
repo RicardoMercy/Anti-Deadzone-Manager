@@ -96,7 +96,7 @@ fn decompress_payload() -> Result<Vec<u8>, String> {
     }
 }
 
-fn slice_payload(raw: &[u8]) -> [&[u8]; 5] {
+fn slice_payload(raw: &[u8]) -> [&[u8]; 9] {
     let mut off = 0usize;
     PAYLOAD_LENS.map(|len| {
         let s = &raw[off..off + len];
@@ -606,7 +606,7 @@ fn perform_install(
     };
 
     let raw_payload = decompress_payload()?;
-    let [app_exe, dll_x64, dll_x86, dll_wgi_x64, dll_wgi_x86] = slice_payload(&raw_payload);
+    let [app_exe, dll_x64, dll_x86, dll_wgi_x64, dll_wgi_x86, dll_di8_x64, dll_di8_x86, dll_910_x64, dll_910_x86] = slice_payload(&raw_payload);
 
     write_file(&exe_path, app_exe)?;
     let _ = fs::remove_file(dir.join("AntiDeadzone.exe"));
@@ -614,6 +614,10 @@ fn perform_install(
     write_file(&dlls_dir.join("AntiDeadzone.x86.dll"), dll_x86)?;
     write_file(&dlls_dir.join("AntiDeadzone.WGI.x64.dll"), dll_wgi_x64)?;
     write_file(&dlls_dir.join("AntiDeadzone.WGI.x86.dll"), dll_wgi_x86)?;
+    write_file(&dlls_dir.join("AntiDeadzone.DInput8.x64.dll"), dll_di8_x64)?;
+    write_file(&dlls_dir.join("AntiDeadzone.DInput8.x86.dll"), dll_di8_x86)?;
+    write_file(&dlls_dir.join("AntiDeadzone.XInput910.x64.dll"), dll_910_x64)?;
+    write_file(&dlls_dir.join("AntiDeadzone.XInput910.x86.dll"), dll_910_x86)?;
 
     // Register centralized data dir + Windows Apps & Features Uninstall entry.
     set_reg_sz(
@@ -1671,6 +1675,10 @@ mod tests {
             root.join("../antideadzone-app/dlls/AntiDeadzone.x86.dll"),
             root.join("../antideadzone-app/dlls/AntiDeadzone.WGI.x64.dll"),
             root.join("../antideadzone-app/dlls/AntiDeadzone.WGI.x86.dll"),
+            root.join("../antideadzone-app/dlls/AntiDeadzone.DInput8.x64.dll"),
+            root.join("../antideadzone-app/dlls/AntiDeadzone.DInput8.x86.dll"),
+            root.join("../antideadzone-app/dlls/AntiDeadzone.XInput910.x64.dll"),
+            root.join("../antideadzone-app/dlls/AntiDeadzone.XInput910.x86.dll"),
         ];
         for (i, path) in expected_paths.iter().enumerate() {
             let disk = fs::read(path).expect("source binary must exist");

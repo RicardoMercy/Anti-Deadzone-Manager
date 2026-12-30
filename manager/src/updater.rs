@@ -18,7 +18,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
 pub const GITHUB_FEED: &str =
     "https://github.com/RicardoMercy/Anti-Deadzone-Manager/releases/latest/download/update.json";
 const UPDATE_MAGIC: &[u8; 4] = b"ADZU";
-const UPDATE_HEADER_LEN: usize = 28; // 4 magic + 4 version + 5 * 4 uncompressed lengths
+const UPDATE_HEADER_LEN_V1: usize = 28; // 4 magic + 4 version + 5 * 4 uncompressed lengths
+const UPDATE_HEADER_LEN_V2: usize = 44; // 4 magic + 4 version + 9 * 4 uncompressed lengths
 const AUTO_CHECK_COOLDOWN_SECS: u64 = 12 * 60 * 60;
 const MAX_FEED_BYTES: usize = 32 * 1024;
 const MAX_BUNDLE_BYTES: u64 = 64 * 1024 * 1024;
@@ -195,6 +196,12 @@ struct RawManifest {
     update_url: String,
     sha256: String,
     bytes: u64,
+    #[serde(default)]
+    update_v2_url: Option<String>,
+    #[serde(default)]
+    sha256_v2: Option<String>,
+    #[serde(default)]
+    bytes_v2: Option<u64>,
 }
 
 pub fn parse_version(v: &str) -> Option<[u32; 4]> {
@@ -254,19 +261,23 @@ pub fn parse_manifest(bytes: &[u8]) -> Result<ReleaseInfo, String> {
     if parse_version(&raw.version).is_none() {
         return Err("Invalid release version.".to_string());
     }
-    validate_https_url(&raw.update_url)?;
-    let sha = raw.sha256.trim().to_ascii_lowercase();
+    let (sel_url, sel_sha, sel_bytes) = match (raw.update_v2_url, raw.sha256_v2, raw.bytes_v2) {
+        (Some(u), Some(s), Some(b)) => (u, s, b),
+        _ => (raw.update_url, raw.sha256, raw.bytes),
+    };
+    validate_https_url(&sel_url)?;
+    let sha = sel_sha.trim().to_ascii_lowercase();
     if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("Invalid release SHA-256 hash.".to_string());
     }
-    if !(1024..=MAX_BUNDLE_BYTES).contains(&raw.bytes) {
+    if !(1024..=MAX_BUNDLE_BYTES).contains(&sel_bytes) {
         return Err("Invalid update bundle size.".to_string());
     }
     Ok(ReleaseInfo {
         version: raw.version.trim().trim_start_matches(['v', 'V']).to_string(),
-        update_url: raw.update_url,
+        update_url: sel_url,
         sha256: sha,
-        bytes: raw.bytes,
+        bytes: sel_bytes,
     })
 }
 
@@ -522,29 +533,59 @@ pub fn http_get_bytes_idle(url: &str, max_bytes: u64) -> Result<Vec<u8>, String>
     Ok(out)
 }
 
-pub fn unpack_adzu_bundle(bundle: &[u8]) -> Result<[Vec<u8>; 5], String> {
-    if bundle.len() <= UPDATE_HEADER_LEN || &bundle[0..4] != UPDATE_MAGIC {
+const BUNDLE_REL_PATHS_V1: [&str; 5] = [
+    "Anti-Deadzone Manager.exe",
+    r"dlls\AntiDeadzone.x64.dll",
+    r"dlls\AntiDeadzone.x86.dll",
+    r"dlls\AntiDeadzone.WGI.x64.dll",
+    r"dlls\AntiDeadzone.WGI.x86.dll",
+];
+
+const BUNDLE_REL_PATHS_V2: [&str; 9] = [
+    "Anti-Deadzone Manager.exe",
+    r"dlls\AntiDeadzone.x64.dll",
+    r"dlls\AntiDeadzone.x86.dll",
+    r"dlls\AntiDeadzone.WGI.x64.dll",
+    r"dlls\AntiDeadzone.WGI.x86.dll",
+    r"dlls\AntiDeadzone.DInput8.x64.dll",
+    r"dlls\AntiDeadzone.DInput8.x86.dll",
+    r"dlls\AntiDeadzone.XInput910.x64.dll",
+    r"dlls\AntiDeadzone.XInput910.x86.dll",
+];
+
+pub struct StagedUpdate {
+    pub version: String,
+    pub files: Vec<(&'static str, Vec<u8>)>,
+}
+
+pub fn unpack_adzu_bundle(bundle: &[u8]) -> Result<Vec<(&'static str, Vec<u8>)>, String> {
+    if bundle.len() <= UPDATE_HEADER_LEN_V1 || &bundle[0..4] != UPDATE_MAGIC {
         return Err("Invalid update bundle header.".to_string());
     }
     let fmt_ver = u32::from_le_bytes([bundle[4], bundle[5], bundle[6], bundle[7]]);
-    if fmt_ver != 1 {
-        return Err("Unsupported update bundle version.".to_string());
+    let (header_len, rel_paths): (usize, &[&'static str]) = match fmt_ver {
+        1 => (UPDATE_HEADER_LEN_V1, &BUNDLE_REL_PATHS_V1),
+        2 => (UPDATE_HEADER_LEN_V2, &BUNDLE_REL_PATHS_V2),
+        _ => return Err("Unsupported update bundle version.".to_string()),
+    };
+    if bundle.len() <= header_len {
+        return Err("Truncated update bundle header.".to_string());
     }
-    let mut lens = [0usize; 5];
+    let mut lens = Vec::with_capacity(rel_paths.len());
     let mut total: usize = 0;
-    for (i, slot) in lens.iter_mut().enumerate() {
+    for i in 0..rel_paths.len() {
         let off = 8 + i * 4;
         let len = u32::from_le_bytes([bundle[off], bundle[off + 1], bundle[off + 2], bundle[off + 3]]) as usize;
         if len < 64 || len > MAX_BUNDLE_BYTES as usize {
             return Err("Invalid payload length in update bundle.".to_string());
         }
-        *slot = len;
+        lens.push(len);
         total = total.checked_add(len).ok_or_else(|| "Update bundle overflow.".to_string())?;
     }
     if total > MAX_BUNDLE_BYTES as usize {
         return Err("Uncompressed update bundle is too large.".to_string());
     }
-    let comp = &bundle[UPDATE_HEADER_LEN..];
+    let comp = &bundle[header_len..];
     let raw = unsafe {
         let mut dh: isize = 0;
         if CreateDecompressor(COMPRESS_ALGORITHM_LZMS, std::ptr::null(), &mut dh) == 0 || dh == 0 {
@@ -567,32 +608,17 @@ pub fn unpack_adzu_bundle(bundle: &[u8]) -> Result<[Vec<u8>; 5], String> {
         out
     };
     let mut off = 0usize;
-    let mut parts: Vec<Vec<u8>> = Vec::with_capacity(5);
-    for len in lens {
+    let mut parts: Vec<(&'static str, Vec<u8>)> = Vec::with_capacity(rel_paths.len());
+    for (rel, len) in rel_paths.iter().copied().zip(lens) {
         let slice = &raw[off..off + len];
         if slice.len() < 2 || &slice[0..2] != b"MZ" {
             return Err("Update binary failed PE validation.".to_string());
         }
-        parts.push(slice.to_vec());
+        parts.push((rel, slice.to_vec()));
         off += len;
     }
-    parts
-        .try_into()
-        .map_err(|_| "Unexpected update payload count.".to_string())
+    Ok(parts)
 }
-
-pub struct StagedUpdate {
-    pub version: String,
-    pub files: [Vec<u8>; 5],
-}
-
-const BUNDLE_REL_PATHS: [&str; 5] = [
-    "Anti-Deadzone Manager.exe",
-    r"dlls\AntiDeadzone.x64.dll",
-    r"dlls\AntiDeadzone.x86.dll",
-    r"dlls\AntiDeadzone.WGI.x64.dll",
-    r"dlls\AntiDeadzone.WGI.x86.dll",
-];
 
 /// Atomically swaps all 4 proxy DLLs and the Manager executable inside `install_dir`,
 /// rolling back cleanly if any rename fails.
@@ -605,7 +631,7 @@ pub fn apply_update(install_dir: &Path, staged: &StagedUpdate) -> Result<PathBuf
 
     fs::create_dir_all(stage.join("dlls"))
         .map_err(|e| format!("Could not create update stage: {e}"))?;
-    for (rel, bytes) in BUNDLE_REL_PATHS.iter().zip(staged.files.iter()) {
+    for (rel, bytes) in &staged.files {
         let dst = stage.join(rel);
         if let Some(p) = dst.parent() {
             let _ = fs::create_dir_all(p);
@@ -623,8 +649,11 @@ pub fn apply_update(install_dir: &Path, staged: &StagedUpdate) -> Result<PathBuf
         })?;
 
     // Swap DLLs first and the running Manager EXE last for clean rollback.
-    let order = [1usize, 2, 3, 4, 0];
-    let mut moved: Vec<(PathBuf, Option<PathBuf>)> = Vec::with_capacity(5);
+    let mut order: Vec<usize> = (1..staged.files.len()).collect();
+    if !staged.files.is_empty() {
+        order.push(0);
+    }
+    let mut moved: Vec<(PathBuf, Option<PathBuf>)> = Vec::with_capacity(staged.files.len());
     let rollback = |moved: &[(PathBuf, Option<PathBuf>)]| {
         for (dst, old) in moved.iter().rev() {
             let _ = fs::remove_file(dst);
@@ -635,7 +664,7 @@ pub fn apply_update(install_dir: &Path, staged: &StagedUpdate) -> Result<PathBuf
     };
 
     for idx in order {
-        let rel = BUNDLE_REL_PATHS[idx];
+        let rel = staged.files[idx].0;
         let src = stage.join(rel);
         let dst = install_dir.join(rel);
         if let Some(parent) = dst.parent() {
@@ -678,7 +707,7 @@ pub fn apply_update(install_dir: &Path, staged: &StagedUpdate) -> Result<PathBuf
     crate::core::update_uninstall_display_version(&staged.version);
     #[cfg(test)]
     let _ = &staged.version;
-    Ok(install_dir.join(BUNDLE_REL_PATHS[0]))
+    Ok(install_dir.join(BUNDLE_REL_PATHS_V2[0]))
 }
 
 /// Cleans up leftover `.update-old-*` and `.update-stage-*` directories on startup.
@@ -936,7 +965,7 @@ mod tests {
         fn CloseCompressor(compressor_handle: isize) -> i32;
     }
 
-    fn build_test_adzu(parts: &[Vec<u8>; 5]) -> Vec<u8> {
+    fn build_test_adzu(fmt_ver: u32, parts: &[Vec<u8>]) -> Vec<u8> {
         let mut raw = Vec::new();
         for p in parts {
             raw.extend_from_slice(p);
@@ -953,9 +982,10 @@ mod tests {
             out.truncate(out_len);
             out
         };
-        let mut bundle = Vec::with_capacity(UPDATE_HEADER_LEN + comp.len());
+        let header_len = 8 + parts.len() * 4;
+        let mut bundle = Vec::with_capacity(header_len + comp.len());
         bundle.extend_from_slice(UPDATE_MAGIC);
-        bundle.extend_from_slice(&1u32.to_le_bytes());
+        bundle.extend_from_slice(&fmt_ver.to_le_bytes());
         for p in parts {
             bundle.extend_from_slice(&(p.len() as u32).to_le_bytes());
         }
@@ -994,6 +1024,23 @@ mod tests {
         assert!(parse_manifest(good.replace("0123456789abcdef", "zzzz").as_bytes()).is_err());
         assert!(parse_manifest(good.replace("\"schemaVersion\": 1", "\"schemaVersion\": 2").as_bytes()).is_err());
         assert!(parse_manifest(&vec![b' '; MAX_FEED_BYTES + 1]).is_err());
+
+        // Dual v1/v2 manifest: v1.1.0+ selects updateV2Url/sha256V2/bytesV2 when present.
+        let dual = r#"{
+            "schemaVersion": 1,
+            "version": "1.1.0",
+            "updateUrl": "https://github.com/RicardoMercy/Anti-Deadzone-Manager/releases/download/v1.1.0/Anti-Deadzone-Manager-Update-v1.bin",
+            "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "bytes": 900000,
+            "updateV2Url": "https://github.com/RicardoMercy/Anti-Deadzone-Manager/releases/download/v1.1.0/Anti-Deadzone-Manager-Update.bin",
+            "sha256V2": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+            "bytesV2": 1000000
+        }"#;
+        let rel2 = parse_manifest(dual.as_bytes()).unwrap();
+        assert_eq!(rel2.version, "1.1.0");
+        assert!(rel2.update_url.ends_with("Anti-Deadzone-Manager-Update.bin"));
+        assert_eq!(rel2.bytes, 1_000_000);
+        assert_eq!(rel2.sha256, "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210");
     }
 
     #[test]
@@ -1004,8 +1051,21 @@ mod tests {
             v[1] = b'Z';
             v
         };
-        let parts = [make_pe(1), make_pe(2), make_pe(3), make_pe(4), make_pe(5)];
-        let bundle = build_test_adzu(&parts);
+        // Test BOTH v1 (5-file) and v2 (7-file with DInput8) bundles.
+        let parts_v1 = [make_pe(1), make_pe(2), make_pe(3), make_pe(4), make_pe(5)];
+        let bundle_v1 = build_test_adzu(1, &parts_v1);
+        let unpacked_v1 = unpack_adzu_bundle(&bundle_v1).unwrap();
+        assert_eq!(unpacked_v1.len(), 5);
+        for ((rel, data), expected) in unpacked_v1.iter().zip(parts_v1.iter()) {
+            assert_eq!(data, expected);
+            assert!(BUNDLE_REL_PATHS_V1.contains(rel));
+        }
+
+        let parts_v2 = [
+            make_pe(10), make_pe(20), make_pe(30), make_pe(40), make_pe(50),
+            make_pe(60), make_pe(70), make_pe(80), make_pe(90),
+        ];
+        let bundle = build_test_adzu(2, &parts_v2);
 
         let mut hasher = Sha256Hasher::new().unwrap();
         hasher.update(&bundle).unwrap();
@@ -1013,22 +1073,25 @@ mod tests {
         assert_eq!(hex.len(), 64);
 
         let unpacked = unpack_adzu_bundle(&bundle).unwrap();
-        assert_eq!(unpacked, parts);
+        assert_eq!(unpacked.len(), 9);
+        for ((_, data), expected) in unpacked.iter().zip(parts_v2.iter()) {
+            assert_eq!(data, expected);
+        }
 
         // Apply into a temp install dir with existing old files, verify swap + cleanup_old
         let dir = std::env::temp_dir().join(format!("adz-upd-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("dlls")).unwrap();
-        for rel in BUNDLE_REL_PATHS {
+        for rel in BUNDLE_REL_PATHS_V1 {
             fs::write(dir.join(rel), b"MZold").unwrap();
         }
         let staged = StagedUpdate {
-            version: "1.0.1".to_string(),
+            version: "1.1.0".to_string(),
             files: unpacked,
         };
         let launched = apply_update(&dir, &staged).unwrap();
         assert_eq!(launched, dir.join("Anti-Deadzone Manager.exe"));
-        for (rel, expected) in BUNDLE_REL_PATHS.iter().zip(parts.iter()) {
+        for (rel, expected) in BUNDLE_REL_PATHS_V2.iter().zip(parts_v2.iter()) {
             assert_eq!(fs::read(dir.join(rel)).unwrap(), *expected);
         }
         cleanup_old(&dir);

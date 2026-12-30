@@ -975,6 +975,7 @@ typedef LONG (NTAPI *PFN_LdrUnregisterDllNotification)(PVOID);
 
 static HANDLE g_wgiEvent     = NULL;
 static HANDLE g_overlayEvent = NULL;
+static HANDLE g_psModEvent   = NULL;
 static PVOID  g_ldrCookie    = NULL;
 
 static PFN_RoGetActivationFactory       g_pRoGetActFactory = NULL;
@@ -992,6 +993,27 @@ static VOID CALLBACK OnDllNotification(ULONG reason, const ADZ_LDR_DLL_NOTIFICAT
     } else if ((chars == 25 && _wcsnicmp(bn->Buffer, L"gameoverlayrenderer64.dll", 25) == 0) ||
                (chars == 23 && _wcsnicmp(bn->Buffer, L"gameoverlayrenderer.dll", 23) == 0)) {
         if (g_overlayEvent) SetEvent(g_overlayEvent);
+    } else if (g_psModEvent) {
+        size_t dirLen = wcslen(g_dllDir);
+        bool inGameDir = false;
+        if (dirLen > 0 && data->Loaded.FullDllName && data->Loaded.FullDllName->Buffer) {
+            size_t fullChars = data->Loaded.FullDllName->Length / sizeof(wchar_t);
+            if (fullChars > dirLen &&
+                _wcsnicmp(data->Loaded.FullDllName->Buffer, g_dllDir, dirLen) == 0 &&
+                (data->Loaded.FullDllName->Buffer[dirLen] == L'\\' ||
+                 data->Loaded.FullDllName->Buffer[dirLen] == L'/')) {
+                inGameDir = true;
+            }
+        }
+        if ((chars == 8  && _wcsnicmp(bn->Buffer, L"SDL2.dll", 8) == 0) ||
+            (chars == 8  && _wcsnicmp(bn->Buffer, L"SDL3.dll", 8) == 0) ||
+            (chars == 10 && _wcsnicmp(bn->Buffer, L"hidapi.dll", 10) == 0) ||
+            (chars == 13 && _wcsnicmp(bn->Buffer, L"libScePad.dll", 13) == 0) ||
+            (chars == 17 && _wcsnicmp(bn->Buffer, L"libScePad_x64.dll", 17) == 0) ||
+            (chars == 15 && _wcsnicmp(bn->Buffer, L"UnityPlayer.dll", 15) == 0) ||
+            inGameDir) {
+            SetEvent(g_psModEvent);
+        }
     }
 }
 
@@ -1268,6 +1290,8 @@ static void EnsureNotInlineHookedOver() {
     }
 }
 
+#include "ps_input.h"
+
 static void EnsureVersion();
 
 static DWORD WINAPI WgiHookThread(LPVOID) {
@@ -1275,14 +1299,58 @@ static DWORD WINAPI WgiHookThread(LPVOID) {
     EnsureVersion();
     ReloadConfigIfNeeded(true);
 
+    // Patch native PlayStation (DualSense / DualSense Edge / DualShock 4) Raw Input & HID IATs immediately
+    // so pure PlayStation/SDL games that never load Windows.Gaming.Input.dll work with zero delay.
+    PsScanAndPatchLoadedModules();
+
     if (GetModuleHandleW(L"Windows.Gaming.Input.dll") == NULL) {
-        if (g_wgiEvent) {
-            WaitForSingleObject(g_wgiEvent, INFINITE);
+        HANDLE waits[2] = {};
+        DWORD nWaits = 0;
+        if (g_wgiEvent) waits[nWaits++] = g_wgiEvent;
+        if (g_psModEvent) waits[nWaits++] = g_psModEvent;
+        ULONGLONG startTick = GetTickCount64();
+        while (nWaits > 0) {
+            ULONGLONG elapsed = GetTickCount64() - startTick;
+            if (elapsed >= 30000) break;
+            DWORD res = WaitForMultipleObjects(nWaits, waits, FALSE, (DWORD)(30000 - elapsed));
+            if (res >= WAIT_OBJECT_0 && res < WAIT_OBJECT_0 + nWaits) {
+                if (waits[res - WAIT_OBJECT_0] == g_wgiEvent) {
+                    break; // Windows.Gaming.Input.dll loaded
+                }
+                Sleep(30);
+                PsScanAndPatchLoadedModules();
+            } else {
+                break;
+            }
+        }
+    }
+
+    if (GetModuleHandleW(L"Windows.Gaming.Input.dll") == NULL) {
+        PsScanAndPatchLoadedModules();
+        // Keep waiting passively (0% CPU) for WGI or late-loaded PlayStation/SDL input DLLs.
+        HANDLE waits[2] = {};
+        DWORD nWaits = 0;
+        if (g_wgiEvent) waits[nWaits++] = g_wgiEvent;
+        if (g_psModEvent) waits[nWaits++] = g_psModEvent;
+        if (nWaits == 0) {
+            InterlockedExchange(&g_wgiThreadDone, 1);
+            return 0;
+        }
+        while (GetModuleHandleW(L"Windows.Gaming.Input.dll") == NULL) {
+            DWORD res = WaitForMultipleObjects(nWaits, waits, FALSE, INFINITE);
+            if (res >= WAIT_OBJECT_0 && res < WAIT_OBJECT_0 + nWaits) {
+                if (waits[res - WAIT_OBJECT_0] == g_wgiEvent) break;
+                Sleep(30);
+                PsScanAndPatchLoadedModules();
+            } else {
+                break;
+            }
         }
     }
 
     // Brief yield so host finishes WinRT startup
     Sleep(100);
+    PsScanAndPatchLoadedModules();
 
     HMODULE hWinrt = LoadLibraryW(L"api-ms-win-core-winrt-l1-1-0.dll");
     HMODULE hStr   = LoadLibraryW(L"api-ms-win-core-winrt-string-l1-1-0.dll");
@@ -1485,6 +1553,7 @@ BOOL WINAPI VerQueryValueW(LPCVOID a, LPCWSTR b, LPVOID* c, PUINT d) {
 
 } // extern "C"
 
+#ifndef ADZ_TESTS
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID lpvReserved) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hModule);
@@ -1518,6 +1587,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID lpvReserved) {
 
         g_wgiEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
         g_overlayEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+        g_psModEvent = CreateEventW(NULL, FALSE, FALSE, NULL);
         HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
         if (ntdll) {
             auto reg = (PFN_LdrRegisterDllNotification)GetProcAddress(ntdll, "LdrRegisterDllNotification");
@@ -1548,7 +1618,9 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID lpvReserved) {
         if (InterlockedCompareExchange(&g_wgiThreadDone, 0, 0) != 0) {
             if (g_wgiEvent) { CloseHandle(g_wgiEvent); g_wgiEvent = NULL; }
             if (g_overlayEvent) { CloseHandle(g_overlayEvent); g_overlayEvent = NULL; }
+            if (g_psModEvent) { CloseHandle(g_psModEvent); g_psModEvent = NULL; }
         }
     }
     return TRUE;
 }
+#endif

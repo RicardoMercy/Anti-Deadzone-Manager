@@ -58,16 +58,19 @@ pub const PRODUCT_NAME: &str = "AntiDeadzone";
 pub const CONFIG_FILE_NAME: &str = "antideadzone.ini";
 pub const DLL_NAMES: &[&str] = &["xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll"];
 pub const WGI_DLL_NAME: &str = "version.dll";
+pub const DINPUT8_DLL_NAME: &str = "dinput8.dll";
 pub const ALL_DLL_NAMES: &[&str] = &[
     "xinput1_4.dll",
     "xinput1_3.dll",
     "xinput9_1_0.dll",
+    "dinput8.dll",
     "version.dll",
 ];
 const XINPUT_ORIG_ALIASES: &[&str] = &[
     "xinput1_4_orig.dll",
     "xinput1_3_orig.dll",
     "xinput9_1_0_orig.dll",
+    "dinput8_orig.dll",
 ];
 
 fn xinput_orig_alias(dll_name: &str) -> Option<&'static str> {
@@ -77,6 +80,8 @@ fn xinput_orig_alias(dll_name: &str) -> Option<&'static str> {
         Some("xinput1_3_orig.dll")
     } else if dll_name.eq_ignore_ascii_case("xinput9_1_0.dll") {
         Some("xinput9_1_0_orig.dll")
+    } else if dll_name.eq_ignore_ascii_case("dinput8.dll") {
+        Some("dinput8_orig.dll")
     } else {
         None
     }
@@ -2372,9 +2377,59 @@ pub fn find_bundled_dll(is_32bit: bool) -> Option<PathBuf> {
 pub fn find_bundled_dll_for(dll_name: &str, is_32bit: bool) -> Option<PathBuf> {
     if dll_name.eq_ignore_ascii_case(WGI_DLL_NAME) {
         find_bundled_wgi_dll(is_32bit)
+    } else if dll_name.eq_ignore_ascii_case(DINPUT8_DLL_NAME)
+        || dll_name.eq_ignore_ascii_case("dinput8_orig.dll")
+    {
+        find_bundled_dinput8_dll(is_32bit)
+    } else if dll_name.eq_ignore_ascii_case("xinput9_1_0.dll")
+        || dll_name.eq_ignore_ascii_case("xinput9_1_0_orig.dll")
+    {
+        find_bundled_xinput910_dll(is_32bit)
     } else {
         find_bundled_dll(is_32bit)
     }
+}
+
+pub fn find_bundled_xinput910_dll(is_32bit: bool) -> Option<PathBuf> {
+    let base = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from("."));
+    let name = if is_32bit {
+        "AntiDeadzone.XInput910.x86.dll"
+    } else {
+        "AntiDeadzone.XInput910.x64.dll"
+    };
+    let c1 = base.join("dlls").join(name);
+    if c1.is_file() {
+        return Some(c1);
+    }
+    let c2 = base.join(name);
+    if c2.is_file() {
+        return Some(c2);
+    }
+    find_bundled_dll(is_32bit)
+}
+
+pub fn find_bundled_dinput8_dll(is_32bit: bool) -> Option<PathBuf> {
+    let base = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from("."));
+    let name = if is_32bit {
+        "AntiDeadzone.DInput8.x86.dll"
+    } else {
+        "AntiDeadzone.DInput8.x64.dll"
+    };
+    let c1 = base.join("dlls").join(name);
+    if c1.is_file() {
+        return Some(c1);
+    }
+    let c2 = base.join(name);
+    if c2.is_file() {
+        return Some(c2);
+    }
+    None
 }
 
 pub fn find_bundled_wgi_dll(is_32bit: bool) -> Option<PathBuf> {
@@ -2754,10 +2809,14 @@ fn uses_wgi_with_cache(
     if dir.join("UnityPlayer.dll").is_file() {
         return true;
     }
-    // Standalone SDL2.dll / SDL3.dll games keep Windows.Gaming.Input inside SDL2/SDL3.dll.
-    let sdl2 = dir.join("SDL2.dll");
-    let sdl3 = dir.join("SDL3.dll");
-    let has_sdl = sdl2.is_file() || sdl3.is_file();
+    // Standalone SDL2/SDL3/PlayStation HID libraries keep WGI or RawInput/HID inside those DLLs.
+    let ps_dll_names = ["SDL2.dll", "SDL3.dll", "hidapi.dll", "libScePad.dll", "libScePad_x64.dll"];
+    let companion_dlls: Vec<PathBuf> = ps_dll_names
+        .iter()
+        .map(|n| dir.join(n))
+        .filter(|p| p.is_file())
+        .collect();
+    let has_companion = !companion_dlls.is_empty();
     if let Some(exe) = g.executable() {
         let imports = read_pe_imported_dlls(&exe);
         if imports
@@ -2767,16 +2826,17 @@ fn uses_wgi_with_cache(
             return true;
         }
         let exe_imports_ver = imports.iter().any(|d| d.eq_ignore_ascii_case(WGI_DLL_NAME));
-        if has_sdl
+        let exe_imports_ps = imports.iter().any(|d| {
+            d.eq_ignore_ascii_case("hid.dll")
+                || ps_dll_names.iter().any(|n| d.eq_ignore_ascii_case(n))
+        });
+        if (has_companion || exe_imports_ps)
             && (exe_imports_ver
-                || (sdl2.is_file()
-                    && read_pe_imported_dlls(&sdl2)
+                || companion_dlls.iter().any(|p| {
+                    read_pe_imported_dlls(p)
                         .iter()
-                        .any(|d| d.eq_ignore_ascii_case(WGI_DLL_NAME)))
-                || (sdl3.is_file()
-                    && read_pe_imported_dlls(&sdl3)
-                        .iter()
-                        .any(|d| d.eq_ignore_ascii_case(WGI_DLL_NAME))))
+                        .any(|d| d.eq_ignore_ascii_case(WGI_DLL_NAME))
+                }))
         {
             return true;
         }
@@ -2799,7 +2859,7 @@ fn uses_wgi(g: &GameEntry) -> bool {
     uses_wgi_with_cache(g, None)
 }
 
-fn detect_xinput_dll_names(g: &GameEntry) -> Vec<String> {
+fn detect_direct_xinput_dll_names(g: &GameEntry) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
     if let Some(exe) = g.executable() {
         for dll in read_pe_imported_dlls(&exe) {
@@ -2838,17 +2898,45 @@ fn detect_xinput_dll_names(g: &GameEntry) -> Vec<String> {
             }
         }
     }
-    if found.is_empty() {
-        found.push("xinput1_4.dll".to_string());
-        found.push("xinput1_3.dll".to_string());
-        found.push("xinput9_1_0.dll".to_string());
+    // Companion engine/input DLLs (UnityPlayer.dll, SDL2.dll, SDL3.dll) often import XInput
+    // while a tiny stub EXE does not.
+    let dir = Path::new(&g.install_path);
+    for comp in ["UnityPlayer.dll", "SDL2.dll", "SDL3.dll"] {
+        let comp_path = dir.join(comp);
+        if comp_path.is_file() {
+            for dll in read_pe_imported_dlls(&comp_path) {
+                if let Some(m) = DLL_NAMES.iter().find(|n| n.eq_ignore_ascii_case(&dll)) {
+                    if !found.iter().any(|x| x.eq_ignore_ascii_case(m)) {
+                        found.push((*m).to_string());
+                    }
+                }
+            }
+        }
     }
     found
 }
 
+fn uses_dinput8(g: &GameEntry) -> bool {
+    if let Some(exe) = g.executable() {
+        return read_pe_imported_dlls(&exe)
+            .iter()
+            .any(|d| d.eq_ignore_ascii_case(DINPUT8_DLL_NAME));
+    }
+    false
+}
+
 fn detect_target_dll_names(g: &GameEntry) -> Vec<String> {
-    let mut found = detect_xinput_dll_names(g);
-    if uses_wgi(g) && !found.iter().any(|x| x.eq_ignore_ascii_case(WGI_DLL_NAME)) {
+    let mut found = detect_direct_xinput_dll_names(g);
+    let want_wgi = uses_wgi(g);
+    let want_di8 = found.is_empty() && uses_dinput8(g);
+    if want_di8 {
+        found.push(DINPUT8_DLL_NAME.to_string());
+    } else if found.is_empty() {
+        found.push("xinput1_4.dll".to_string());
+        found.push("xinput1_3.dll".to_string());
+        found.push("xinput9_1_0.dll".to_string());
+    }
+    if want_wgi && !found.iter().any(|x| x.eq_ignore_ascii_case(WGI_DLL_NAME)) {
         found.push(WGI_DLL_NAME.to_string());
     }
     found
@@ -2902,6 +2990,11 @@ pub fn install_auto(g: &GameEntry, settings: &AntiDeadzoneSettings) -> Result<Ve
     let is_32 = detect_is_32bit(g);
     if find_bundled_dll(is_32).is_none() {
         return Err(format!("Missing bundled {} DLL.", if is_32 { "x86" } else { "x64" }));
+    }
+    if targets.iter().any(|t| t.eq_ignore_ascii_case(DINPUT8_DLL_NAME))
+        && find_bundled_dinput8_dll(is_32).is_none()
+    {
+        return Err("Missing bundled DirectInput 8 DLL — run Setup.exe to add DirectInput 8 support.".to_string());
     }
 
     for old in find_installed_dlls(game_dir) {
@@ -3216,6 +3309,14 @@ pub fn auto_install_missing_with(
     let wgi86 = find_bundled_wgi_dll(true);
     let whash64 = wgi64.as_deref().and_then(file_fingerprint);
     let whash86 = wgi86.as_deref().and_then(file_fingerprint);
+    let di64 = find_bundled_dinput8_dll(false);
+    let di86 = find_bundled_dinput8_dll(true);
+    let dhash64 = di64.as_deref().and_then(file_fingerprint);
+    let dhash86 = di86.as_deref().and_then(file_fingerprint);
+    let x910_64 = find_bundled_xinput910_dll(false);
+    let x910_86 = find_bundled_xinput910_dll(true);
+    let x910_hash64 = x910_64.as_deref().and_then(file_fingerprint);
+    let x910_hash86 = x910_86.as_deref().and_then(file_fingerprint);
 
     for (i, g) in games.iter().enumerate() {
         let path = trim_end_slash(&g.install_path);
@@ -3242,13 +3343,18 @@ pub fn auto_install_missing_with(
 
         let existing = find_installed_dlls(&path);
         if !existing.is_empty() {
+            let want_32 = detect_is_32bit(g);
             // Upgrade already-installed proxy DLLs on BOTH RHI and manual games.
-            if g.runtime_exe.is_some() && DLL_NAMES.iter().any(|n| !dir.join(n).exists()) {
-                for name in detect_xinput_dll_names(g) {
+            if g.runtime_exe.is_some() {
+                let targets = detect_target_dll_names(g);
+                for name in targets {
                     if !DLL_NAMES.contains(&name.as_str()) || dir.join(&name).exists() {
                         continue;
                     }
-                    let Some(src) = find_bundled_dll(detect_is_32bit(g)) else { continue };
+                    if xinput_orig_alias(&name).is_some_and(|a| dir.join(a).exists()) {
+                        continue;
+                    }
+                    let Some(src) = find_bundled_dll_for(&name, want_32) else { continue };
                     let tmp = dir.join(format!("{name}.adz-tmp"));
                     if fs::copy(src, &tmp).is_ok() && fs::rename(&tmp, dir.join(&name)).is_ok() {
                         installed += 1;
@@ -3268,17 +3374,35 @@ pub fn auto_install_missing_with(
                     }
                 }
             }
-            let want_32 = detect_is_32bit(g);
-            // Auto-repair if a third-party XInput wrapper/mod loader overwrote our DLL after install.
-            for name in DLL_NAMES {
+            // Auto-repair if a third-party XInput/DInput8 wrapper/mod loader overwrote our DLL after install.
+            for name in ["xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll", "dinput8.dll"] {
+                let is_di = name.eq_ignore_ascii_case(DINPUT8_DLL_NAME);
+                let is_910 = name.eq_ignore_ascii_case("xinput9_1_0.dll");
+                if is_di && !existing.iter().any(|e| e.eq_ignore_ascii_case(DINPUT8_DLL_NAME) || e.eq_ignore_ascii_case("dinput8_orig.dll")) {
+                    continue;
+                }
                 let full = dir.join(name);
                 if !full.is_file() || is_anti_deadzone_dll(&full) || is_microsoft_dll(&full) {
                     continue;
                 }
-                let Some(src) = (if want_32 { src86.as_deref() } else { src64.as_deref() }) else {
+                let Some(src) = (match (is_di, is_910, want_32) {
+                    (true, _, true) => di86.as_deref(),
+                    (true, _, false) => di64.as_deref(),
+                    (_, true, true) => x910_86.as_deref(),
+                    (_, true, false) => x910_64.as_deref(),
+                    (false, false, true) => src86.as_deref(),
+                    (false, false, false) => src64.as_deref(),
+                }) else {
                     continue;
                 };
-                let Some(expected) = (if want_32 { hash86 } else { hash64 }) else {
+                let Some(expected) = (match (is_di, is_910, want_32) {
+                    (true, _, true) => dhash86,
+                    (true, _, false) => dhash64,
+                    (_, true, true) => x910_hash86,
+                    (_, true, false) => x910_hash64,
+                    (false, false, true) => hash86,
+                    (false, false, false) => hash64,
+                }) else {
                     continue;
                 };
                 if let Some(alias) = detect_orig_chain_alias(&full, name) {
@@ -3327,11 +3451,19 @@ pub fn auto_install_missing_with(
             for dll in &existing {
                 let full = dir.join(dll);
                 let is_wgi = dll.eq_ignore_ascii_case(WGI_DLL_NAME);
-                let (src_opt, exp_opt) = match (is_wgi, want_32) {
-                    (true, true) => (wgi86.as_deref(), whash86),
-                    (true, false) => (wgi64.as_deref(), whash64),
-                    (false, true) => (src86.as_deref(), hash86),
-                    (false, false) => (src64.as_deref(), hash64),
+                let is_di = dll.eq_ignore_ascii_case(DINPUT8_DLL_NAME)
+                    || dll.eq_ignore_ascii_case("dinput8_orig.dll");
+                let is_910 = dll.eq_ignore_ascii_case("xinput9_1_0.dll")
+                    || dll.eq_ignore_ascii_case("xinput9_1_0_orig.dll");
+                let (src_opt, exp_opt) = match (is_wgi, is_di, is_910, want_32) {
+                    (true, _, _, true) => (wgi86.as_deref(), whash86),
+                    (true, _, _, false) => (wgi64.as_deref(), whash64),
+                    (_, true, _, true) => (di86.as_deref(), dhash86),
+                    (_, true, _, false) => (di64.as_deref(), dhash64),
+                    (_, _, true, true) => (x910_86.as_deref(), x910_hash86),
+                    (_, _, true, false) => (x910_64.as_deref(), x910_hash64),
+                    (false, false, false, true) => (src86.as_deref(), hash86),
+                    (false, false, false, false) => (src64.as_deref(), hash64),
                 };
                 let (Some(src), Some(expected)) = (src_opt, exp_opt) else {
                     continue;
@@ -3378,6 +3510,39 @@ pub fn auto_install_missing_with(
                     }
                     clear_readonly(&dest);
                     let tmp = dir.join(format!("{}.adz-tmp", WGI_DLL_NAME));
+                    if fs::copy(src, &tmp).is_ok() && fs::rename(&tmp, &dest).is_ok() {
+                        installed += 1;
+                    } else {
+                        let _ = fs::remove_file(&tmp);
+                        pending += 1;
+                    }
+                }
+            }
+            // If this is a DirectInput-only game previously installed in v1.0.x (XInput fallback only), add dinput8.dll now.
+            if detect_direct_xinput_dll_names(g).is_empty()
+                && uses_dinput8(g)
+                && !existing.iter().any(|x| {
+                    x.eq_ignore_ascii_case(DINPUT8_DLL_NAME)
+                        || x.eq_ignore_ascii_case("dinput8_orig.dll")
+                })
+            {
+                if let Some(src) = if want_32 { di86.as_deref() } else { di64.as_deref() } {
+                    let mut dest = dir.join(DINPUT8_DLL_NAME);
+                    let mut target_name = DINPUT8_DLL_NAME;
+                    if dest.is_file() && !is_anti_deadzone_dll(&dest) && !is_microsoft_dll(&dest) {
+                        if let Some(alias) = detect_orig_chain_alias(&dest, DINPUT8_DLL_NAME) {
+                            dest = dir.join(alias);
+                            target_name = alias;
+                        }
+                    }
+                    if target_name == DINPUT8_DLL_NAME {
+                        let backup = dir.join(format!("{}.original", DINPUT8_DLL_NAME));
+                        if dest.is_file() && !is_anti_deadzone_dll(&dest) && !backup.exists() {
+                            let _ = fs::copy(&dest, &backup);
+                        }
+                    }
+                    clear_readonly(&dest);
+                    let tmp = dir.join(format!("{}.adz-tmp", target_name));
                     if fs::copy(src, &tmp).is_ok() && fs::rename(&tmp, &dest).is_ok() {
                         installed += 1;
                     } else {
@@ -4653,6 +4818,114 @@ pub mod tracking {
                 Some("xinput1_4_orig.dll")
             );
             assert_eq!(detect_orig_chain_alias(&plain_mock, "xinput1_3.dll"), None);
+            let _ = fs::remove_dir_all(&base);
+        }
+
+        #[test]
+        fn detects_dinput8_orig_chain_wrapper() {
+            let base = std::env::temp_dir().join(format!("adz-di8-orig-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&base);
+            fs::create_dir_all(&base).unwrap();
+            let mock = base.join("dinput8.dll");
+            let plain = base.join("dinput8_plain.dll");
+            fs::write(&mock, b"MZ...chain...dinput8_orig.dll...").unwrap();
+            fs::write(&plain, b"MZ...regular_loader...").unwrap();
+            assert_eq!(detect_orig_chain_alias(&mock, "dinput8.dll"), Some("dinput8_orig.dll"));
+            assert_eq!(detect_orig_chain_alias(&plain, "dinput8.dll"), None);
+            let _ = fs::remove_dir_all(&base);
+        }
+
+        fn write_synthetic_pe(path: &Path, imports: &[&str]) {
+            // Minimal PE32+ image with 1 section (.rdata at RVA 0x1000, file offset 0x200).
+            let mut img = vec![0u8; 0x1000];
+            img[0] = b'M'; img[1] = b'Z';
+            img[0x3C..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+            let pe = 0x40usize;
+            img[pe..pe + 4].copy_from_slice(b"PE\0\0");
+            img[pe + 4..pe + 6].copy_from_slice(&0x8664u16.to_le_bytes()); // x64
+            img[pe + 6..pe + 8].copy_from_slice(&1u16.to_le_bytes()); // 1 section
+            img[pe + 20..pe + 22].copy_from_slice(&0xF0u16.to_le_bytes()); // opt hdr size
+            let opt = pe + 24;
+            img[opt..opt + 2].copy_from_slice(&0x20Bu16.to_le_bytes()); // PE32+
+            img[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes()); // num data dirs
+            img[opt + 120..opt + 124].copy_from_slice(&0x1000u32.to_le_bytes()); // import RVA
+            let sec = opt + 0xF0;
+            img[sec..sec + 6].copy_from_slice(b".rdata");
+            img[sec + 8..sec + 12].copy_from_slice(&0xE00u32.to_le_bytes()); // vsize
+            img[sec + 12..sec + 16].copy_from_slice(&0x1000u32.to_le_bytes()); // va
+            img[sec + 16..sec + 20].copy_from_slice(&0xE00u32.to_le_bytes()); // rsize
+            img[sec + 20..sec + 24].copy_from_slice(&0x200u32.to_le_bytes()); // roff
+            let mut desc_off = 0x200usize;
+            let mut name_off = 0x200usize + (imports.len() + 1) * 20;
+            for name in imports {
+                let name_rva = 0x1000u32 + (name_off - 0x200) as u32;
+                img[desc_off + 12..desc_off + 16].copy_from_slice(&name_rva.to_le_bytes());
+                img[name_off..name_off + name.len()].copy_from_slice(name.as_bytes());
+                img[name_off + name.len()] = 0;
+                desc_off += 20;
+                name_off += name.len() + 1;
+            }
+            fs::write(path, &img).unwrap();
+        }
+
+        #[test]
+        fn detect_target_dll_names_picks_dinput8_and_ps_hid_correctly() {
+            let base = std::env::temp_dir().join(format!("adz-detect-pe-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&base);
+            let mk = |sub: &str, imports: &[&str]| {
+                let d = base.join(sub);
+                fs::create_dir_all(&d).unwrap();
+                let exe = d.join("game.exe");
+                write_synthetic_pe(&exe, imports);
+                GameEntry {
+                    name: sub.into(),
+                    install_path: d.to_string_lossy().into_owned(),
+                    runtime_exe: Some(exe),
+                    ..Default::default()
+                }
+            };
+
+            let g_xi = mk("xi", &["xinput1_4.dll"]);
+            assert_eq!(detect_target_dll_names(&g_xi), vec!["xinput1_4.dll"]);
+
+            let g_di = mk("di", &["dinput8.dll"]);
+            assert_eq!(detect_target_dll_names(&g_di), vec!["dinput8.dll"]);
+
+            let g_both = mk("both", &["xinput1_3.dll", "dinput8.dll"]);
+            assert_eq!(detect_target_dll_names(&g_both), vec!["xinput1_3.dll"]);
+
+            let g_ps = mk("ps", &["hid.dll", "version.dll"]);
+            assert_eq!(
+                detect_target_dll_names(&g_ps),
+                vec!["xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll", "version.dll"]
+            );
+
+            let g_unity_stub = mk("unity_stub", &["kernel32.dll"]);
+            write_synthetic_pe(
+                &Path::new(&g_unity_stub.install_path).join("UnityPlayer.dll"),
+                &["kernel32.dll"],
+            );
+            assert_eq!(
+                detect_target_dll_names(&g_unity_stub),
+                vec!["xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll", "version.dll"]
+            );
+
+            let g_unity_xi = mk("unity_xi", &["kernel32.dll"]);
+            write_synthetic_pe(
+                &Path::new(&g_unity_xi.install_path).join("UnityPlayer.dll"),
+                &["xinput1_4.dll"],
+            );
+            assert_eq!(
+                detect_target_dll_names(&g_unity_xi),
+                vec!["xinput1_4.dll", "version.dll"]
+            );
+
+            let g_fallback = mk("fb", &["kernel32.dll"]);
+            assert_eq!(
+                detect_target_dll_names(&g_fallback),
+                vec!["xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll"]
+            );
+
             let _ = fs::remove_dir_all(&base);
         }
         #[test]

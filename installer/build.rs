@@ -148,10 +148,26 @@ fn main() {
                 "../dlls/AntiDeadzone.WGI.x86.dll",
                 "../antideadzone-app/dlls/AntiDeadzone.WGI.x86.dll",
             ),
+            pick(
+                "../dlls/AntiDeadzone.DInput8.x64.dll",
+                "../antideadzone-app/dlls/AntiDeadzone.DInput8.x64.dll",
+            ),
+            pick(
+                "../dlls/AntiDeadzone.DInput8.x86.dll",
+                "../antideadzone-app/dlls/AntiDeadzone.DInput8.x86.dll",
+            ),
+            pick(
+                "../dlls/AntiDeadzone.XInput910.x64.dll",
+                "../antideadzone-app/dlls/AntiDeadzone.XInput910.x64.dll",
+            ),
+            pick(
+                "../dlls/AntiDeadzone.XInput910.x86.dll",
+                "../antideadzone-app/dlls/AntiDeadzone.XInput910.x86.dll",
+            ),
         ];
 
         let mut raw = Vec::new();
-        let mut lens = [0usize; 5];
+        let mut lens = [0usize; 9];
         for (i, p) in inputs.iter().enumerate() {
             println!("cargo:rerun-if-changed={}", p.display());
             let bytes = std::fs::read(p)
@@ -164,11 +180,11 @@ fn main() {
         let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
         std::fs::write(out_dir.join("payload.lzms"), &comp)
             .expect("failed writing payload.lzms");
-        // Also emit the self-contained ADZU update bundle for fast in-app updates (~1 MB).
+        // Also emit the self-contained ADZU v2 update bundle (9 files) for fast in-app updates (~1 MB).
         if std::env::var("PROFILE").as_deref() == Ok("release") {
-            let mut bundle = Vec::with_capacity(28 + comp.len());
+            let mut bundle = Vec::with_capacity(44 + comp.len());
             bundle.extend_from_slice(b"ADZU");
-            bundle.extend_from_slice(&1u32.to_le_bytes());
+            bundle.extend_from_slice(&2u32.to_le_bytes());
             for len in lens {
                 bundle.extend_from_slice(&(len as u32).to_le_bytes());
             }
@@ -180,8 +196,8 @@ fn main() {
         }
         let meta = format!(
             "const PAYLOAD_LZMS: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/payload.lzms\"));\n\
-             const PAYLOAD_LENS: [usize; 5] = [{}, {}, {}, {}, {}];\n",
-            lens[0], lens[1], lens[2], lens[3], lens[4]
+             const PAYLOAD_LENS: [usize; 9] = [{}, {}, {}, {}, {}, {}, {}, {}, {}];\n",
+            lens[0], lens[1], lens[2], lens[3], lens[4], lens[5], lens[6], lens[7], lens[8]
         );
         std::fs::write(out_dir.join("payload_meta.rs"), meta)
             .expect("failed writing payload_meta.rs");

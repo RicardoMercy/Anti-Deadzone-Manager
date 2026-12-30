@@ -2,7 +2,7 @@
 
 Eliminate oversized controller deadzones in any PC game — without Steam Input, GPU hooks, or background overhead.
 
-Anti-Deadzone Manager deploys a lightweight per-game XInput / Windows.Gaming.Input proxy that applies Steam Input's exact **Anti-Deadzone** and **Buffer** math in real time, paired with a controller-friendly in-game overlay.
+Anti-Deadzone Manager deploys lightweight per-game **XInput**, **Windows.Gaming.Input**, native **DualSense / DualSense Edge / DualShock 4 (USB & Bluetooth)**, and **DirectInput 8** proxies that apply Steam Input's exact **Anti-Deadzone** and **Buffer** math in real time, paired with a controller-friendly in-game overlay.
 
 <p align="center">
   <img src="docs/in-game-overlay.jpg" alt="In-game overlay" width="840" />
@@ -14,6 +14,7 @@ Anti-Deadzone Manager deploys a lightweight per-game XInput / Windows.Gaming.Inp
 
 ## Key Features
 
+- **Universal Controller API Coverage** — Per-game proxies for **XInput** (`xinput1_4.dll`, `xinput1_3.dll`, and exact-ordinal `xinput9_1_0.dll`), **Windows.Gaming.Input** (`version.dll`), native **PlayStation HID & Raw Input** (DualSense, DualSense Edge & DualShock 4 over USB & Bluetooth with automatic CRC-32 updates inside `version.dll`), and **DirectInput 8** (`dinput8.dll` with Sony & Xbox/generic layouts, racing-wheel/HOTAS exclusion, and mod-loader chaining via `dinput8.dll.original` / `dinput8_orig.dll`).
 - **Per-Game Live Tuning** — Adjust Left & Right stick **Anti-DZ** and **Buffer** live in-game with instant hot-reload (`0 ms`), per-game saved profiles, and one-click Reset / Undo.
 - **In-Game Overlay (SDR & HDR)** — Independent **keyboard** (`Ctrl + Alt + D` by default) and **controller** toggle shortcuts work side by side (controller toggle is unbound by default to avoid game conflicts and can be bound to any button combo such as `LB + RB` in the Controls tab). Navigate with D-Pad while keeping analog sticks live to feel changes immediately, reposition anywhere with **Move Mode**, resize live (`75%–150%`), and tune native **FP16 scRGB HDR** brightness (`50–1000 nits`).
 - **Zero Performance Impact** — Native Rust & C++ with no DirectX/Vulkan/OpenGL injection, no active game hooks, minimal idle RAM in tray, and zero impact on 1% / 0.1% lows.
@@ -39,3 +40,7 @@ Requires Windows with the **Rust** toolchain (`x86_64-pc-windows-msvc`) and **Vi
 ```powershell
 .\build-release.ps1
 ```
+
+## Credits
+
+- **[RHI (ReShade HDR Installer)](https://github.com/RankFTW/RHI)** by **RankFTW** — inspired the **DirectInput 8** (`dinput8.dll`), native **DualSense / DualShock 4** HID & Raw Input, and exact **`xinput9_1_0.dll`** ordinal additions in `v1.1.0` (originally built as extensions on top of Anti-Deadzone Manager in `RHI.AntiDeadzone`, then cleanly re-implemented and hardened here).
