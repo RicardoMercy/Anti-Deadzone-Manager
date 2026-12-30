@@ -2679,24 +2679,53 @@ fn read_pe_imported_dlls(exe_path: &Path) -> Vec<String> {
 }
 
 fn contains_bytes_icase(hay: &[u8], needle_lower: &[u8]) -> bool {
-    if needle_lower.is_empty() || hay.len() < needle_lower.len() {
+    let nlen = needle_lower.len();
+    if nlen == 0 || hay.len() < nlen {
         return false;
     }
-    hay.windows(needle_lower.len())
-        .any(|w| w.iter().zip(needle_lower).all(|(&a, &b)| a.to_ascii_lowercase() == b))
+    let first = needle_lower[0];
+    let first_up = first.to_ascii_uppercase();
+    let end = hay.len() - nlen;
+    let mut i = 0;
+    while i <= end {
+        let b = hay[i];
+        if (b == first || b == first_up)
+            && hay[i + 1..i + nlen]
+                .iter()
+                .zip(&needle_lower[1..])
+                .all(|(&a, &c)| a.to_ascii_lowercase() == c)
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 fn contains_utf16_icase(hay: &[u8], needle_lower: &[u8]) -> bool {
-    let nlen = needle_lower.len() * 2;
-    if needle_lower.is_empty() || hay.len() < nlen {
+    let nlen = needle_lower.len();
+    let byte_len = nlen * 2;
+    if nlen == 0 || hay.len() < byte_len {
         return false;
     }
-    hay.windows(nlen).any(|w| {
-        needle_lower
-            .iter()
-            .enumerate()
-            .all(|(i, &b)| w[i * 2].to_ascii_lowercase() == b && w[i * 2 + 1] == 0)
-    })
+    let first = needle_lower[0];
+    let first_up = first.to_ascii_uppercase();
+    let end = hay.len() - byte_len;
+    let mut i = 0;
+    while i <= end {
+        let b = hay[i];
+        if (b == first || b == first_up)
+            && hay[i + 1] == 0
+            && (1..nlen).all(|k| {
+                hay[i + k * 2].to_ascii_lowercase() == needle_lower[k]
+                    && hay[i + k * 2 + 1] == 0
+            })
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 #[derive(Serialize, Deserialize)]
@@ -3519,12 +3548,13 @@ pub fn auto_install_missing_with(
                 }
             }
             // If this is a DirectInput-only game previously installed in v1.0.x (XInput fallback only), add dinput8.dll now.
-            if detect_direct_xinput_dll_names(g).is_empty()
-                && uses_dinput8(g)
-                && !existing.iter().any(|x| {
-                    x.eq_ignore_ascii_case(DINPUT8_DLL_NAME)
-                        || x.eq_ignore_ascii_case("dinput8_orig.dll")
-                })
+            // Check in-memory installed list first, then cheap PE import check, and only run the
+            // broader XInput byte scan last to avoid reading 8 MB per installed game on every sync.
+            if !existing.iter().any(|x| {
+                x.eq_ignore_ascii_case(DINPUT8_DLL_NAME)
+                    || x.eq_ignore_ascii_case("dinput8_orig.dll")
+            }) && uses_dinput8(g)
+                && detect_direct_xinput_dll_names(g).is_empty()
             {
                 if let Some(src) = if want_32 { di86.as_deref() } else { di64.as_deref() } {
                     let mut dest = dir.join(DINPUT8_DLL_NAME);
@@ -3825,7 +3855,7 @@ pub fn perform_full_uninstall(keep_profiles: bool) {
     }
     if let Ok(bytes) = fs::read(data_dir().join("wgi_cache.json")) {
         let s = String::from_utf8_lossy(&bytes);
-        if let Ok(map) = serde_json::from_str::<HashMap<String, (u64, u64, bool)>>(s.trim_start_matches('\u{feff}')) {
+        if let Ok(map) = serde_json::from_str::<HashMap<String, WgiCacheEntry>>(s.trim_start_matches('\u{feff}')) {
             for k in map.keys() {
                 if let Some(par) = Path::new(k).parent() {
                     dirs.insert(trim_end_slash(&par.to_string_lossy()));
@@ -4213,6 +4243,29 @@ mod tests {
             let dlls = detect_target_dll_names(&game);
             assert!(dlls.iter().any(|d| d.eq_ignore_ascii_case("xinput1_4.dll")));
         }
+    }
+
+    #[test]
+    fn wgi_cache_entry_deserializes_object_format_and_icase_scan_matches() {
+        let json = r#"{"C:\\Games\\Demo\\Demo.exe":{"size":1234,"mtime":5678,"wgi":true}}"#;
+        let parsed: HashMap<String, WgiCacheEntry> = serde_json::from_str(json).unwrap();
+        assert_eq!(parsed.len(), 1);
+        let entry = parsed.get(r"C:\Games\Demo\Demo.exe").unwrap();
+        assert_eq!((entry.size, entry.mtime, entry.wgi), (1234, 5678, true));
+        assert!(serde_json::from_str::<HashMap<String, (u64, u64, bool)>>(json).is_err());
+
+        assert!(contains_bytes_icase(b"prefix XInput1_4.dll suffix", b"xinput1_4.dll"));
+        assert!(!contains_bytes_icase(b"prefix XInput1_3.dll suffix", b"xinput1_4.dll"));
+        assert!(contains_bytes_icase(b"x", b"x"));
+        assert!(!contains_bytes_icase(b"", b"x"));
+
+        let mut u16_buf = vec![b'a', 0xFF];
+        for b in b"WiNdOwS.GaMiNg.InPuT" {
+            u16_buf.push(*b);
+            u16_buf.push(0);
+        }
+        assert!(contains_utf16_icase(&u16_buf, b"windows.gaming.input"));
+        assert!(!contains_utf16_icase(&u16_buf, b"xinput1_4.dll"));
     }
 }
 // Process discovery is read-only. The ordinary install path still performs

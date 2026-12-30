@@ -160,13 +160,32 @@ static void TestPlayStation() {
     CHECK(dsUsb[1] == 0x80 && dsUsb[2] == 0x80 && dsUsb[3] == 0x80 && dsUsb[4] == 0x80);
     CHECK(dsUsb[5] == 0 && dsUsb[6] == 0 && dsUsb[8] == 0x08 && dsUsb[9] == 0 && dsUsb[10] == 0);
 
-    // 4. DualSense BT simple (0x01, 10B)
+    // 4. DualSense BT simple (0x01, 10B) and 78B padded BT simple report
     uint8_t dsBtSimple[10] = {};
     dsBtSimple[0] = 0x01; dsBtSimple[1] = 192; dsBtSimple[2] = 128;
     dsBtSimple[5] = 0x31; dsBtSimple[6] = 0x0F; dsBtSimple[8] = 200; dsBtSimple[9] = 150;
     CHECK(TransformPlayStationReport(PsKind::DualSense, dsBtSimple, 10, cfg, 0x02));
     CHECK(std::abs((int)dsBtSimple[1] - 205) <= 1);
     CHECK(dsBtSimple[5] == 0x08 && dsBtSimple[6] == 0 && dsBtSimple[8] == 0 && dsBtSimple[9] == 0);
+
+    // Regression: DualSense BT simple 0x01 delivered in a 78-byte HID buffer must NOT use USB offsets
+    uint8_t dsBtSimple78[78] = {};
+    dsBtSimple78[0] = 0x01; dsBtSimple78[1] = 192; dsBtSimple78[2] = 128;
+    dsBtSimple78[5] = 0x31; dsBtSimple78[6] = 0x0F; dsBtSimple78[8] = 200; dsBtSimple78[9] = 150;
+    CHECK(TransformPlayStationReport(PsKind::DualSense, dsBtSimple78, 78, cfg, 0x02));
+    CHECK(std::abs((int)dsBtSimple78[1] - 205) <= 1);
+    CHECK(dsBtSimple78[5] == 0x08 && dsBtSimple78[6] == 0 && dsBtSimple78[8] == 0 && dsBtSimple78[9] == 0);
+
+    // Regression: DS4 BT 0x11 in a 547-byte HID buffer (Windows InputReportByteLength=547)
+    uint8_t ds4bt547[547] = {};
+    ds4bt547[0] = 0x11; ds4bt547[3] = 192; ds4bt547[4] = 128;
+    ds4bt547[7] = 0x42; ds4bt547[10] = 200;
+    crc = PsBtHidCrc32(ds4bt547, 74);
+    memcpy(ds4bt547 + 74, &crc, 4);
+    CHECK(TransformPlayStationReport(PsKind::DualShock4, ds4bt547, sizeof(ds4bt547), cfg, 0));
+    CHECK(std::abs((int)ds4bt547[3] - 205) <= 1);
+    memcpy(&gotCrc, ds4bt547 + 74, 4);
+    CHECK(gotCrc == PsBtHidCrc32(ds4bt547, 74));
 
     // 5. DualSense BT extended (0x31, 78B) + valid CRC-32 after blocking
     uint8_t dsBt[78] = {};
@@ -180,20 +199,28 @@ static void TestPlayStation() {
     memcpy(&gotCrc, dsBt + 74, 4);
     CHECK(gotCrc == PsBtHidCrc32(dsBt, 74));
 
-    // 6. CloseHandle cache eviction prevents handle-reuse corruption
+    // 6. CloseHandle cache eviction + lock-free bloom filter prevents handle-reuse corruption
     HANDLE fakeHid = (HANDLE)(uintptr_t)0xCAFE1234;
+    HANDLE uncachedOther = (HANDLE)(uintptr_t)0x00001008;
     AcquireSRWLockExclusive(&g_psLock);
     g_psHidCache[0] = { fakeHid, PsKind::DualSense, true };
     InterlockedIncrement(&g_psHidValidCount);
+    PsRebuildHandleBloomLocked();
     ReleaseSRWLockExclusive(&g_psLock);
+    CHECK(((uint64_t)InterlockedCompareExchange64(&g_psHandleBloom, 0, 0) & PsHandleBit(fakeHid)) != 0);
+    // Closing an uncached handle takes the bloom fast-path without evicting fakeHid
+    PsEvictHidHandle(uncachedOther);
+    CHECK(g_psHidCache[0].valid && g_psHidCache[0].file == fakeHid);
     PsEvictHidHandle(fakeHid);
     bool stillCached = false;
     AcquireSRWLockShared(&g_psLock);
-    for (unsigned i = 0; i < _countof(g_psHidCache); ++i) {
+    for (unsigned i = 0; i < g_psHidHighWater; ++i) {
         if (g_psHidCache[i].valid && g_psHidCache[i].file == fakeHid) stillCached = true;
     }
     ReleaseSRWLockShared(&g_psLock);
     CHECK(!stillCached);
+    CHECK(g_psHidHighWater == 0);
+    CHECK(InterlockedCompareExchange64(&g_psHandleBloom, 0, 0) == 0);
 
     // 7. Async ReadFile ERROR_IO_PENDING preservation + GetOverlappedResult + Ex single-transform
     g_cfg = cfg;
@@ -208,6 +235,7 @@ static void TestPlayStation() {
     AcquireSRWLockExclusive(&g_psLock);
     g_psHidCache[1] = { fakeHid, PsKind::DualSense, true };
     InterlockedIncrement(&g_psHidValidCount);
+    PsRebuildHandleBloomLocked();
     ReleaseSRWLockExclusive(&g_psLock);
 
     uint8_t asyncBuf[64] = {};
@@ -233,10 +261,38 @@ static void TestPlayStation() {
     CHECK(std::abs((int)asyncBuf[1] - 205) <= 1);
     PsEvictHidHandle(fakeHid);
 
+    // 7b. Regression: Hook_ReadFile handles 547-byte DS4 Bluetooth reports (ceiling raised from 128 -> 1024)
+    AcquireSRWLockExclusive(&g_psLock);
+    g_psHidCache[1] = { fakeHid, PsKind::DualShock4, true };
+    InterlockedIncrement(&g_psHidValidCount);
+    PsRebuildHandleBloomLocked();
+    ReleaseSRWLockExclusive(&g_psLock);
+    g_origReadFile = [](HANDLE, LPVOID buf, DWORD n, LPDWORD got, LPOVERLAPPED) -> BOOL {
+        CHECK(n == 547);
+        uint8_t* b = (uint8_t*)buf;
+        memset(b, 0, n);
+        b[0] = 0x11; b[3] = 192; b[4] = 128;
+        uint32_t c = PsBtHidCrc32(b, 74);
+        memcpy(b + 74, &c, 4);
+        if (got) *got = 547;
+        SetLastError(ERROR_SUCCESS);
+        return TRUE;
+    };
+    uint8_t bt547Buf[547] = {};
+    DWORD got547 = 0;
+    CHECK(Hook_ReadFile(fakeHid, bt547Buf, sizeof(bt547Buf), &got547, NULL));
+    CHECK(got547 == 547);
+    CHECK(std::abs((int)bt547Buf[3] - 205) <= 1);
+    uint32_t crc547 = 0;
+    memcpy(&crc547, bt547Buf + 74, 4);
+    CHECK(crc547 == PsBtHidCrc32(bt547Buf, 74));
+    PsEvictHidHandle(fakeHid);
+
     // #6: Synchronous overlapped ReadFile with lpNumberOfBytesRead == NULL uses ov.InternalHigh (10B), not buffer cap (128B).
     AcquireSRWLockExclusive(&g_psLock);
     g_psHidCache[1] = { fakeHid, PsKind::DualSense, true };
     InterlockedIncrement(&g_psHidValidCount);
+    PsRebuildHandleBloomLocked();
     ReleaseSRWLockExclusive(&g_psLock);
     g_origReadFile = [](HANDLE, LPVOID buf, DWORD, LPDWORD, LPOVERLAPPED ovPtr) -> BOOL {
         uint8_t* b = (uint8_t*)buf;

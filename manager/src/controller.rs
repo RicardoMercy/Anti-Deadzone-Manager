@@ -48,7 +48,8 @@ pub struct ControllerNav {
     get_state_ex: Option<FnGetStateEx>,
     get_state: Option<FnGetStateEx>,
     ps_reader: PsPadReader,
-    last_ps_packet: u32,
+    last_xi_input_mask: u32,
+    last_ps_input_mask: u32,
     active_style: PadStyle,
     style_changed: bool,
     last_source_ps: bool,
@@ -147,7 +148,8 @@ impl ControllerNav {
             get_state_ex,
             get_state,
             ps_reader: PsPadReader::new(),
-            last_ps_packet: 0,
+            last_xi_input_mask: 0,
+            last_ps_input_mask: 0,
             active_style: PadStyle::Xbox,
             style_changed: false,
             last_source_ps: false,
@@ -271,11 +273,21 @@ impl ControllerNav {
         None
     }
 
-    fn is_state_active(st: &XInputStateEx, pkt_changed: bool) -> bool {
-        pkt_changed
-            || st.gamepad.buttons != 0
-            || st.gamepad.left_trigger > 160
-            || st.gamepad.right_trigger > 160
+    fn input_mask(st: &XInputStateEx) -> u32 {
+        let mut mask = st.gamepad.buttons as u32;
+        if st.gamepad.left_trigger > 160 {
+            mask |= pad_mask::LT;
+        }
+        if st.gamepad.right_trigger > 160 {
+            mask |= pad_mask::RT;
+        }
+        mask
+    }
+
+    fn is_state_active(st: &XInputStateEx, prev_input_mask: u32) -> bool {
+        let cur_mask = Self::input_mask(st);
+        cur_mask != 0
+            || cur_mask != prev_input_mask
             || st.gamepad.thumb_lx.unsigned_abs() > 8000
             || st.gamepad.thumb_ly.unsigned_abs() > 8000
             || st.gamepad.thumb_rx.unsigned_abs() > 8000
@@ -283,16 +295,16 @@ impl ControllerNav {
     }
 
     fn read_state(&mut self) -> Option<XInputStateEx> {
-        let prev_xi_pkt = self.last_packet;
         let xi = self.read_xinput_state();
-        let xi_pkt_changed = xi.as_ref().is_some_and(|s| s.packet_number != prev_xi_pkt);
-        let ps = self.ps_reader.read_state(self.is_capturing);
-        let ps_pkt_changed = ps.as_ref().is_some_and(|(s, _)| s.packet_number != self.last_ps_packet);
-        if let Some((ref ps_st, _)) = ps {
-            self.last_ps_packet = ps_st.packet_number;
-        }
-        let xi_active = xi.as_ref().is_some_and(|s| Self::is_state_active(s, xi_pkt_changed));
-        let ps_active = ps.as_ref().is_some_and(|(s, _)| Self::is_state_active(s, ps_pkt_changed));
+        let ps = self.ps_reader.read_state(self.is_capturing, xi.is_some());
+        let xi_active = xi
+            .as_ref()
+            .is_some_and(|s| Self::is_state_active(s, self.last_xi_input_mask));
+        let ps_active = ps
+            .as_ref()
+            .is_some_and(|(s, _)| Self::is_state_active(s, self.last_ps_input_mask));
+        self.last_xi_input_mask = xi.as_ref().map_or(0, Self::input_mask);
+        self.last_ps_input_mask = ps.as_ref().map_or(0, |(s, _)| Self::input_mask(s));
 
         let (chosen, use_ps, style) = choose_pad_source(
             xi,
@@ -1083,5 +1095,40 @@ mod tests {
         assert!(st.is_none());
         assert!(!is_ps);
         assert_eq!(style, PadStyle::PlayStation5);
+    }
+
+    #[test]
+    fn sub_deadzone_drift_with_changing_packet_does_not_flip_prompts() {
+        let mut xi_drift = XInputStateEx {
+            packet_number: 42,
+            ..Default::default()
+        };
+        xi_drift.gamepad.thumb_lx = 900; // tiny idle drift below 8000 threshold
+        xi_drift.gamepad.left_trigger = 12; // below 160 threshold
+        assert!(!ControllerNav::is_state_active(&xi_drift, 0));
+
+        let mut ps_drift = XInputStateEx {
+            packet_number: 99,
+            ..Default::default()
+        };
+        ps_drift.gamepad.thumb_ry = -600;
+        assert!(!ControllerNav::is_state_active(&ps_drift, 0));
+
+        // Even while both pads report drifting packet numbers, last_source_ps stays stable (no flicker).
+        let (_, is_ps, style) = choose_pad_source(
+            Some(xi_drift),
+            ControllerNav::is_state_active(&xi_drift, 0),
+            Some((ps_drift, PsModel::DualSense)),
+            ControllerNav::is_state_active(&ps_drift, 0),
+            true,
+            PadStyle::PlayStation5,
+        );
+        assert!(is_ps);
+        assert_eq!(style, PadStyle::PlayStation5);
+
+        // Button press or release edge DOES activate.
+        assert!(ControllerNav::is_state_active(&xi_drift, pad_mask::BTN_A));
+        xi_drift.gamepad.buttons = pad_mask::BTN_A as u16;
+        assert!(ControllerNav::is_state_active(&xi_drift, 0));
     }
 }

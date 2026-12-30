@@ -1398,6 +1398,9 @@ static DWORD WINAPI WgiHookThread(LPVOID) {
         }
     }
 
+    // Final pass for any PlayStation/SDL input DLL loaded during WGI startup.
+    PsScanAndPatchLoadedModules();
+
     // Unregister DLL notification now that WGI and any Steam Overlay detour are handled.
     PVOID cookie = InterlockedExchangePointer(&g_ldrCookie, NULL);
     if (cookie) {

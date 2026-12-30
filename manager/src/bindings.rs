@@ -116,11 +116,6 @@ pub mod pad_mask {
         }
     }
 
-    #[cfg(test)]
-    pub fn format(mask: u32) -> String {
-        format_styled(mask, PadStyle::Xbox)
-    }
-
     pub fn pop_count(mask: u32) -> u32 {
         mask.count_ones()
     }

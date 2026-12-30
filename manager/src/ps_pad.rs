@@ -73,12 +73,21 @@ pub fn identify_sony_pid(vid: u16, pid: u16) -> Option<PsModel> {
 
 #[inline]
 fn axis_x(v: u8) -> i16 {
-    ((v as i32 - 128) * 257).clamp(i16::MIN as i32, i16::MAX as i32) as i16
+    let d = v as i32 - 128;
+    // Snap ±3 raw-byte center jitter (~2.3%) to 0 so idle Sony pads generate 0 mutex locks/sec.
+    if d.abs() <= 3 {
+        return 0;
+    }
+    (d * 257).clamp(i16::MIN as i32, i16::MAX as i32) as i16
 }
 
 #[inline]
 fn axis_y(v: u8) -> i16 {
-    ((128 - v as i32) * 257).clamp(i16::MIN as i32, i16::MAX as i32) as i16
+    let d = 128 - v as i32;
+    if d.abs() <= 3 {
+        return 0;
+    }
+    (d * 257).clamp(i16::MIN as i32, i16::MAX as i32) as i16
 }
 
 fn build_gamepad(
@@ -363,7 +372,7 @@ fn query_input_report_len(handle: *mut c_void) -> Option<usize> {
         let mut caps: HidpCaps = std::mem::zeroed();
         let st = (api.get_caps)(ppd, &mut caps);
         (api.free_preparsed)(ppd);
-        if st >= 0 && caps.input_report_byte_length >= 10 {
+        if st >= 0 && caps.input_report_byte_length >= 10 && caps.input_report_byte_length <= 4096 {
             Some(caps.input_report_byte_length as usize)
         } else {
             None
@@ -371,19 +380,32 @@ fn query_input_report_len(handle: *mut c_void) -> Option<usize> {
     }
 }
 
-fn find_sony_hid_device() -> Option<(Vec<u16>, PsModel)> {
+fn find_sony_hid_devices() -> Vec<(Vec<u16>, PsModel)> {
+    let mut found = Vec::new();
     unsafe {
         let mut count: u32 = 0;
         let elem_sz = std::mem::size_of::<RawInputDeviceList>() as u32;
         if GetRawInputDeviceList(std::ptr::null_mut(), &mut count, elem_sz) != 0 || count == 0 {
-            return None;
+            return found;
         }
-        let cap = count.min(128) as usize;
+        let mut cap = (count as usize + 8).min(512);
         let mut list: Vec<RawInputDeviceList> = Vec::with_capacity(cap);
-        let mut actual = cap as u32;
-        let got = GetRawInputDeviceList(list.as_mut_ptr(), &mut actual, elem_sz);
+        let mut got = u32::MAX;
+        for _ in 0..2 {
+            list.reserve(cap.saturating_sub(list.capacity()));
+            let mut actual = cap as u32;
+            let r = GetRawInputDeviceList(list.as_mut_ptr(), &mut actual, elem_sz);
+            if r != u32::MAX {
+                got = r;
+                break;
+            }
+            if actual == 0 || actual as usize <= cap {
+                break;
+            }
+            cap = (actual as usize + 8).min(512);
+        }
         if got == u32::MAX {
-            return None;
+            return found;
         }
         list.set_len(got as usize);
 
@@ -438,10 +460,10 @@ fn find_sony_hid_device() -> Option<(Vec<u16>, PsModel)> {
             if let Some(last) = name_buf.last_mut() {
                 *last = 0;
             }
-            return Some((name_buf, model));
+            found.push((name_buf, model));
         }
     }
-    None
+    found
 }
 
 #[derive(Default)]
@@ -529,27 +551,32 @@ impl PsPadReader {
     }
 
     fn try_connect(&mut self) {
-        let Some((path, model)) = find_sony_hid_device() else {
-            return;
-        };
-        let handle = unsafe {
-            CreateFileW(
-                path.as_ptr(),
-                GENERIC_READ,
-                FILE_SHARE_READ | FILE_SHARE_WRITE,
-                std::ptr::null(),
-                OPEN_EXISTING,
-                FILE_FLAG_OVERLAPPED,
-                std::ptr::null_mut(),
-            )
-        };
-        if handle.is_null() || handle == INVALID_HANDLE {
-            return;
-        }
-        let Some(report_len) = query_input_report_len(handle) else {
-            unsafe {
-                CloseHandle(handle);
+        let mut chosen = None;
+        for (path, model) in find_sony_hid_devices() {
+            let handle = unsafe {
+                CreateFileW(
+                    path.as_ptr(),
+                    GENERIC_READ,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    std::ptr::null(),
+                    OPEN_EXISTING,
+                    FILE_FLAG_OVERLAPPED,
+                    std::ptr::null_mut(),
+                )
+            };
+            if handle.is_null() || handle == INVALID_HANDLE {
+                continue;
             }
+            let Some(report_len) = query_input_report_len(handle) else {
+                unsafe {
+                    CloseHandle(handle);
+                }
+                continue;
+            };
+            chosen = Some((handle, model, report_len));
+            break;
+        }
+        let Some((handle, model, report_len)) = chosen else {
             return;
         };
         let stop_event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
@@ -584,7 +611,7 @@ impl PsPadReader {
                     alive_t.store(false, Ordering::Release);
                     return;
                 }
-                let mut buf = vec![0u8; report_len.min(256)];
+                let mut buf = vec![0u8; report_len.min(4096)];
                 let mut prev = XInputGamepad::default();
                 let mut has_prev = false;
                 let handles = [ov_ev, stop_ev];
@@ -606,6 +633,9 @@ impl PsPadReader {
                             let wait = WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE);
                             if wait != WAIT_OBJECT_0 || stop_t.load(Ordering::Acquire) {
                                 CancelIoEx(h, &ov);
+                                // Wait for cancelled IRP to finish before dropping stack ov / heap buf.
+                                let mut xfer: u32 = 0;
+                                let _ = GetOverlappedResult(h, &mut ov, &mut xfer, 1);
                                 break;
                             }
                             let mut xfer: u32 = 0;
@@ -659,7 +689,7 @@ impl PsPadReader {
         });
     }
 
-    pub fn read_state(&mut self, fast_probe: bool) -> Option<(XInputStateEx, PsModel)> {
+    pub fn read_state(&mut self, fast_probe: bool, xinput_connected: bool) -> Option<(XInputStateEx, PsModel)> {
         if !self.active {
             return None;
         }
@@ -683,7 +713,13 @@ impl PsPadReader {
                 return None;
             }
         }
-        let interval_ms = if fast_probe { 500 } else { 1000 };
+        let interval_ms = if fast_probe {
+            500
+        } else if xinput_connected {
+            3000
+        } else {
+            1000
+        };
         if self.last_probe.elapsed().as_millis() < interval_ms {
             return None;
         }
@@ -850,5 +886,45 @@ mod tests {
         assert!(parse_ps_report(PsModel::DualSense, true, &[0x01; 9]).is_none());
         assert!(parse_ps_report(PsModel::DualSense, false, &[0x31; 11]).is_none());
         assert!(parse_ps_report(PsModel::DualShock4, false, &[0x99; 64]).is_none());
+    }
+
+    #[test]
+    fn snaps_center_jitter_and_parses_ds4_547b_and_ds5_78b_bt_simple() {
+        // ±3 raw-byte center jitter snaps cleanly to 0; ±4 starts responding.
+        for v in 125u8..=131u8 {
+            assert_eq!(axis_x(v), 0, "axis_x({v})");
+            assert_eq!(axis_y(v), 0, "axis_y({v})");
+        }
+        assert!(axis_x(132) > 0 && axis_x(124) < 0);
+        assert!(axis_y(132) < 0 && axis_y(124) > 0);
+
+        // DS4 Bluetooth 547-byte 0x11 report (InputReportByteLength = 547 on Windows)
+        let mut bt547 = [0u8; 547];
+        bt547[0] = 0x11;
+        bt547[3] = 127; // within ±3 jitter -> 0
+        bt547[4] = 129; // within ±3 jitter -> 0
+        bt547[5] = 255;
+        bt547[6] = 128;
+        bt547[7] = 0x20 | 0x08; // Cross + neutral hat
+        bt547[10] = 210;
+        let gp = parse_ps_report(PsModel::DualShock4, false, &bt547).unwrap();
+        assert_eq!(gp.thumb_lx, 0);
+        assert_eq!(gp.thumb_ly, 0);
+        assert!(gp.thumb_rx > 32000);
+        assert_eq!(gp.buttons as u32, pad_mask::BTN_A);
+        assert_eq!(gp.left_trigger, 210);
+
+        // DualSense BT simple 0x01 delivered inside a 78-byte buffer uses DS4 layout
+        let mut simple78 = [0u8; 78];
+        simple78[0] = 0x01;
+        simple78[1..5].copy_from_slice(&[128, 128, 128, 128]);
+        simple78[5] = 0x40 | 0x08; // Circle + neutral hat
+        simple78[6] = 0x02; // R1
+        simple78[8] = 150;
+        simple78[9] = 230;
+        let gp_s78 = parse_ps_report(PsModel::DualSense, false, &simple78).unwrap();
+        assert_eq!(gp_s78.buttons as u32, pad_mask::BTN_B | pad_mask::RIGHT_SHOULDER);
+        assert_eq!(gp_s78.left_trigger, 150);
+        assert_eq!(gp_s78.right_trigger, 230);
     }
 }

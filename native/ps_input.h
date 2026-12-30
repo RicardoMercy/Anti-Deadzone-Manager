@@ -123,11 +123,11 @@ static inline bool TransformPlayStationReport(
     } else {
         if (id == 0x01u) {
             stickOff = 1;
-            if (len >= 64) {
-                // DualSense USB full report
+            if (len == 64) {
+                // DualSense USB full report (always 64 bytes)
                 trigOff = 5; btnOff = 8;
             } else {
-                // DualSense Bluetooth simple 10-byte report
+                // DualSense Bluetooth simple report (10..78 bytes) uses DS4 layout
                 btnOff = 5; trigOff = 8;
             }
         } else if (id == 0x31u && len >= 12) {
@@ -244,10 +244,34 @@ static PsRawDevCache    g_psRawCache[32]   = {};
 static unsigned         g_psRawCursor      = 0;
 static PsHidHandleCache g_psHidCache[128]  = {};
 static unsigned         g_psHidCursor      = 0;
+static unsigned         g_psHidHighWater   = 0;
 static volatile LONG    g_psHidValidCount  = 0;
 static PsPendingRead    g_psPending[64]    = {};
 static volatile LONG    g_psPendingCount   = 0;
+static volatile LONG64  g_psHandleBloom    = 0;
 static volatile LONG    g_psLoggedHit      = 0;
+
+static inline uint64_t PsHandleBit(HANDLE h) {
+    return 1ULL << (((uintptr_t)h >> 2) & 63u);
+}
+
+static void PsRebuildHandleBloomLocked() {
+    uint64_t mask = 0;
+    unsigned hw = 0;
+    for (unsigned i = 0; i < _countof(g_psHidCache); ++i) {
+        if (g_psHidCache[i].valid) {
+            mask |= PsHandleBit(g_psHidCache[i].file);
+            hw = i + 1;
+        }
+    }
+    g_psHidHighWater = hw;
+    for (unsigned i = 0; i < _countof(g_psPending); ++i) {
+        if (g_psPending[i].active) {
+            mask |= PsHandleBit(g_psPending[i].file);
+        }
+    }
+    InterlockedExchange64(&g_psHandleBloom, (LONG64)mask);
+}
 
 static bool PsProcessReport(PsKind kind, uint8_t* report, DWORD len) {
     if (kind == PsKind::None || !report || len < 10) return false;
@@ -312,7 +336,8 @@ static PsKind PsLookupRawDevice(HANDLE hDevice) {
 static PsKind PsLookupHidHandle(HANDLE hFile) {
     if (!hFile || hFile == INVALID_HANDLE_VALUE) return PsKind::None;
     AcquireSRWLockShared(&g_psLock);
-    for (unsigned i = 0; i < _countof(g_psHidCache); ++i) {
+    unsigned hw = g_psHidHighWater;
+    for (unsigned i = 0; i < hw; ++i) {
         if (g_psHidCache[i].valid && g_psHidCache[i].file == hFile) {
             PsKind k = g_psHidCache[i].kind;
             ReleaseSRWLockShared(&g_psLock);
@@ -336,7 +361,7 @@ static PsKind PsLookupHidHandle(HANDLE hFile) {
 
     AcquireSRWLockExclusive(&g_psLock);
     bool updated = false;
-    for (unsigned i = 0; i < _countof(g_psHidCache); ++i) {
+    for (unsigned i = 0; i < g_psHidHighWater; ++i) {
         if (g_psHidCache[i].valid && g_psHidCache[i].file == hFile) {
             g_psHidCache[i].kind = kind;
             updated = true;
@@ -345,12 +370,21 @@ static PsKind PsLookupHidHandle(HANDLE hFile) {
     }
     if (!updated) {
         unsigned slot = g_psHidCursor++ % _countof(g_psHidCache);
-        if (!g_psHidCache[slot].valid) {
+        bool replacedValid = g_psHidCache[slot].valid;
+        if (!replacedValid) {
             InterlockedIncrement(&g_psHidValidCount);
         }
         g_psHidCache[slot].file  = hFile;
         g_psHidCache[slot].kind  = kind;
         g_psHidCache[slot].valid = true;
+        if (slot + 1 > g_psHidHighWater) {
+            g_psHidHighWater = slot + 1;
+        }
+        if (replacedValid) {
+            PsRebuildHandleBloomLocked();
+        } else {
+            InterlockedOr64(&g_psHandleBloom, (LONG64)PsHandleBit(hFile));
+        }
     }
     ReleaseSRWLockExclusive(&g_psLock);
     return kind;
@@ -362,10 +396,15 @@ static void PsEvictHidHandle(HANDLE hFile) {
         InterlockedCompareExchange(&g_psPendingCount, 0, 0) == 0) {
         return;
     }
-    // Fast shared check before taking exclusive lock.
+    // Lock-free 64-bit bloom filter fast path (~97% of non-HID CloseHandle calls exit in 2 ops).
+    if (((uint64_t)InterlockedCompareExchange64(&g_psHandleBloom, 0, 0) & PsHandleBit(hFile)) == 0) {
+        return;
+    }
+    // Shared check before taking exclusive lock.
     bool found = false;
     AcquireSRWLockShared(&g_psLock);
-    for (unsigned i = 0; i < _countof(g_psHidCache); ++i) {
+    unsigned hw = g_psHidHighWater;
+    for (unsigned i = 0; i < hw; ++i) {
         if (g_psHidCache[i].valid && g_psHidCache[i].file == hFile) {
             found = true;
             break;
@@ -383,12 +422,14 @@ static void PsEvictHidHandle(HANDLE hFile) {
     if (!found) return;
 
     AcquireSRWLockExclusive(&g_psLock);
-    for (unsigned i = 0; i < _countof(g_psHidCache); ++i) {
+    bool removed = false;
+    for (unsigned i = 0; i < g_psHidHighWater; ++i) {
         if (g_psHidCache[i].valid && g_psHidCache[i].file == hFile) {
             g_psHidCache[i].valid = false;
             g_psHidCache[i].file  = NULL;
             g_psHidCache[i].kind  = PsKind::None;
             InterlockedDecrement(&g_psHidValidCount);
+            removed = true;
         }
     }
     for (unsigned i = 0; i < _countof(g_psPending); ++i) {
@@ -399,7 +440,11 @@ static void PsEvictHidHandle(HANDLE hFile) {
             g_psPending[i].buf    = NULL;
             g_psPending[i].kind   = PsKind::None;
             InterlockedDecrement(&g_psPendingCount);
+            removed = true;
         }
+    }
+    if (removed) {
+        PsRebuildHandleBloomLocked();
     }
     ReleaseSRWLockExclusive(&g_psLock);
 }
@@ -425,6 +470,7 @@ static void PsRegisterPending(HANDLE hFile, LPOVERLAPPED ov, uint8_t* buf, PsKin
         g_psPending[freeIdx].kind   = kind;
         g_psPending[freeIdx].active = 1;
         InterlockedIncrement(&g_psPendingCount);
+        InterlockedOr64(&g_psHandleBloom, (LONG64)PsHandleBit(hFile));
     }
     ReleaseSRWLockExclusive(&g_psLock);
 }
@@ -535,8 +581,9 @@ static BOOL WINAPI Hook_ReadFile(HANDLE hFile, LPVOID lpBuffer, DWORD nNumberOfB
     PFN_ReadFile orig = g_origReadFile;
     if (!orig) return FALSE;
 
-    // Fast path: HID input reports are always 10..128 bytes.
-    if (!lpBuffer || nNumberOfBytesToRead < 10 || nNumberOfBytesToRead > 128) {
+    // Fast path: HID input reports are 10..547 bytes (DS4 Bluetooth InputReportByteLength=547);
+    // ceiling of 1024 still skips all 4 KB+ disk/asset reads.
+    if (!lpBuffer || nNumberOfBytesToRead < 10 || nNumberOfBytesToRead > 1024) {
         return orig(hFile, lpBuffer, nNumberOfBytesToRead, lpNumberOfBytesRead, lpOverlapped);
     }
 

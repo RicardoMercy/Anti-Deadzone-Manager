@@ -859,7 +859,7 @@ impl SetupState {
 
         // Intro line
         c.draw_text(
-            "Install Anti-Deadzone Manager with bundled XInput and WGI proxy DLLs.",
+            "Install Anti-Deadzone Manager with bundled XInput, DirectInput 8, and WGI proxy DLLs.",
             RectF::new(pad, self.p(56), self.width as f32 - pad * 2.0, self.p(24)),
             9.25,
             false,

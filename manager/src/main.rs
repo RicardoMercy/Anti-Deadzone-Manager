@@ -2196,13 +2196,14 @@ impl AppState {
         } else {
             60
         };
-        let want_hid = want != 0
-            && (self.overlay.visible
-                || self.controller.is_capturing
-                || self.capturing_toggle.is_some()
-                || self.release_ab_guard
-                || self.main_is_focused()
-                || need_pad_poll);
+        let want_hid = dialog::is_modal_open()
+            || (want != 0
+                && (self.overlay.visible
+                    || self.controller.is_capturing
+                    || self.capturing_toggle.is_some()
+                    || self.release_ab_guard
+                    || self.main_is_focused()
+                    || need_pad_poll));
         self.controller.set_hid_active(want_hid);
         if want != self.ctrl_interval_ms {
             self.ctrl_interval_ms = want;
@@ -5584,7 +5585,7 @@ unsafe extern "system" fn main_wnd_proc(
                             if app.overlay.visible {
                                 app.overlay.invalidate();
                             }
-                            if main_focused {
+                            if IsWindowVisible(hwnd) != 0 {
                                 app.invalidate_main();
                             }
                             app.update_tray_tooltip();
@@ -6172,6 +6173,7 @@ unsafe extern "system" fn main_wnd_proc(
             return 0;
         }
         WM_DESTROY => {
+            KillTimer(hwnd, TIMER_CONTROLLER);
             KillTimer(hwnd, TIMER_UPDATE_PROGRESS);
             KillTimer(hwnd, TIMER_LOG_COPIED);
             KillTimer(hwnd, TIMER_TRAY_RETRY);
@@ -6179,6 +6181,7 @@ unsafe extern "system" fn main_wnd_proc(
             APP.with(|cell| {
                 if let Ok(mut opt) = cell.try_borrow_mut() {
                     if let Some(app) = opt.as_mut() {
+                        app.controller.set_hid_active(false);
                         app.anim_gen_atomic.fetch_add(1, Ordering::Relaxed);
                         app.overlay.release_hdr();
                         app.updater.cancel();
