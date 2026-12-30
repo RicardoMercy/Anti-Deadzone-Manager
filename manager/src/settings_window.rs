@@ -644,11 +644,26 @@ impl SettingsState {
         let btn_focused = self.focus_id == 5;
         let btn_hov = self.hover_id == 5;
         let (bg, bd, fg) = if ready {
-            let active = btn_hov || btn_focused;
             (
-                if active { theme::PRIMARY_BTN_HOVER_BG } else { theme::PRIMARY_BTN_BG },
-                Some(if active { theme::PRIMARY_BTN_HOVER_BORDER } else { theme::PRIMARY_BTN_BORDER }),
-                if active { theme::PRIMARY_BTN_HOVER_FG } else { theme::PRIMARY_BTN_FG },
+                if btn_hov {
+                    theme::PRIMARY_BTN_HOVER_BG
+                } else if btn_focused {
+                    theme::BTN_FOCUS_BG
+                } else {
+                    theme::PRIMARY_BTN_BG
+                },
+                Some(if btn_focused {
+                    theme::BTN_FOCUS_BORDER
+                } else if btn_hov {
+                    theme::PRIMARY_BTN_HOVER_BORDER
+                } else {
+                    theme::PRIMARY_BTN_BORDER
+                }),
+                if btn_hov || btn_focused {
+                    theme::PRIMARY_BTN_HOVER_FG
+                } else {
+                    theme::PRIMARY_BTN_FG
+                },
             )
         } else {
             (

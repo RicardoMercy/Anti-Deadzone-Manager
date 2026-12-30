@@ -329,11 +329,10 @@ impl DialogState {
             let hov = self.hover_id == i as i32;
             let focused = self.show_focus && self.focus_idx == i;
             let (bg, border, fg) = if btn.primary {
-                let active = hov || focused;
                 (
-                    if active { theme::PRIMARY_BTN_HOVER_BG } else { theme::PRIMARY_BTN_BG },
-                    Some(if active { theme::PRIMARY_BTN_HOVER_BORDER } else { theme::PRIMARY_BTN_BORDER }),
-                    if active { theme::PRIMARY_BTN_HOVER_FG } else { theme::PRIMARY_BTN_FG },
+                    if hov { theme::PRIMARY_BTN_HOVER_BG } else if focused { theme::BTN_FOCUS_BG } else { theme::PRIMARY_BTN_BG },
+                    Some(if focused { theme::BTN_FOCUS_BORDER } else if hov { theme::PRIMARY_BTN_HOVER_BORDER } else { theme::PRIMARY_BTN_BORDER }),
+                    if hov || focused { theme::PRIMARY_BTN_HOVER_FG } else { theme::PRIMARY_BTN_FG },
                 )
             } else if (hov || focused) && btn.danger_hover {
                 (

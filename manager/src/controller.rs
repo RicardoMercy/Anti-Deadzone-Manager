@@ -1,7 +1,6 @@
 use crate::bindings::{pad_mask, ControllerBindings, PadAction, PadStyle};
 use crate::core::to_wide;
 use crate::ps_pad::{PsModel, PsPadReader};
-use std::collections::HashSet;
 use std::time::Instant;
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
@@ -57,8 +56,8 @@ pub struct ControllerNav {
     last_packet: u32,
     last_probe: Instant,
     prev_mask: u32,
-    active_chords: HashSet<PadAction>,
-    active_keys: HashSet<PadAction>,
+    active_chords: u32,
+    active_keys: u32,
     hold_dir: i32,
     hold_start: Instant,
     last_repeat: Instant,
@@ -157,8 +156,8 @@ impl ControllerNav {
             last_packet: 0,
             last_probe: now - std::time::Duration::from_secs(2),
             prev_mask: 0,
-            active_chords: HashSet::new(),
-            active_keys: HashSet::new(),
+            active_chords: 0,
+            active_keys: 0,
             hold_dir: 0,
             hold_start: now,
             last_repeat: now,
@@ -350,7 +349,7 @@ impl ControllerNav {
         if self.is_capturing {
             events.push(ControllerEvent::RawMaskSampled(mask));
             self.prev_mask = mask;
-            self.active_chords.clear();
+            self.active_chords = 0;
             self.hold_dir = 0;
             self.row_hold_dir = 0;
             self.hdr_fine_dir = 0;
@@ -358,20 +357,20 @@ impl ControllerNav {
             return events;
         }
 
-        // Helper as inline method via chord check without holding closure borrow across loop
-        let chord_just_pressed = |chords: &mut HashSet<PadAction>, action: PadAction, cur_mask: u32| -> bool {
+        let chord_just_pressed = |chords: &mut u32, action: PadAction, cur_mask: u32| -> bool {
+            let bit = action.bit();
             let req = bindings.get(action);
             if req == 0 {
-                chords.remove(&action);
+                *chords &= !bit;
                 return false;
             }
             let held = (cur_mask & req) == req;
-            if held && !chords.contains(&action) {
-                chords.insert(action);
+            if held && (*chords & bit) == 0 {
+                *chords |= bit;
                 return true;
             }
             if !held {
-                chords.remove(&action);
+                *chords &= !bit;
             }
             false
         };
@@ -408,14 +407,15 @@ impl ControllerNav {
             !chord.is_empty() && chord.as_slice().iter().all(|&packed| key_held(packed))
         };
 
-        let key_just_pressed = |keys: &mut HashSet<PadAction>, action: PadAction| -> bool {
+        let key_just_pressed = |keys: &mut u32, action: PadAction| -> bool {
+            let bit = action.bit();
             let held = key_chord_held(action);
-            if held && !keys.contains(&action) {
-                keys.insert(action);
+            if held && (*keys & bit) == 0 {
+                *keys |= bit;
                 return true;
             }
             if !held {
-                keys.remove(&action);
+                *keys &= !bit;
             }
             false
         };
@@ -430,19 +430,20 @@ impl ControllerNav {
         }
 
         if !overlay_open {
-            if !self.active_chords.is_empty() || !self.active_keys.is_empty() {
+            if self.active_chords != 0 || self.active_keys != 0 {
                 for &a in PadAction::ALL {
                     if a == PadAction::ToggleOverlay {
                         continue;
                     }
-                    if self.active_chords.contains(&a) {
+                    let bit = a.bit();
+                    if (self.active_chords & bit) != 0 {
                         let req = bindings.get(a);
                         if req == 0 || (mask & req) != req {
-                            self.active_chords.remove(&a);
+                            self.active_chords &= !bit;
                         }
                     }
-                    if self.active_keys.contains(&a) && !key_chord_held(a) {
-                        self.active_keys.remove(&a);
+                    if (self.active_keys & bit) != 0 && !key_chord_held(a) {
+                        self.active_keys &= !bit;
                     }
                 }
             }
@@ -619,16 +620,17 @@ impl ControllerNav {
                     PadAction::JumpMinus,
                     PadAction::JumpPlus,
                 ] {
+                    let bit = a.bit();
                     let req = bindings.get(a);
                     if req != 0 && (mask & req) == req {
-                        self.active_chords.insert(a);
+                        self.active_chords |= bit;
                     } else {
-                        self.active_chords.remove(&a);
+                        self.active_chords &= !bit;
                     }
                     if key_chord_held(a) {
-                        self.active_keys.insert(a);
+                        self.active_keys |= bit;
                     } else {
-                        self.active_keys.remove(&a);
+                        self.active_keys &= !bit;
                     }
                 }
                 let now = Instant::now();

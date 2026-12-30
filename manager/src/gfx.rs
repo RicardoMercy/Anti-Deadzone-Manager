@@ -4,6 +4,8 @@
 #![allow(non_snake_case)]
 
 use crate::core::to_wide;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::c_void;
 use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, BITMAPINFO,
@@ -54,11 +56,11 @@ pub mod theme {
     pub const REMOVE_BTN_HOVER_BG: Rgb = Rgb::rgb(106, 26, 44);
     pub const REMOVE_BTN_HOVER_BORDER: Rgb = Rgb::rgb(208, 66, 92);
     pub const REMOVE_BTN_HOVER_FG: Rgb = Rgb::rgb(255, 240, 243);
-    pub const PRIMARY_BTN_BG: Rgb = Rgb::rgb(22, 50, 86);
-    pub const PRIMARY_BTN_BORDER: Rgb = Rgb::rgb(46, 114, 196);
-    pub const PRIMARY_BTN_FG: Rgb = Rgb::rgb(224, 240, 255);
-    pub const PRIMARY_BTN_HOVER_BG: Rgb = Rgb::rgb(30, 72, 126);
-    pub const PRIMARY_BTN_HOVER_BORDER: Rgb = Rgb::rgb(78, 162, 255);
+    pub const PRIMARY_BTN_BG: Rgb = Rgb::rgb(42, 47, 58);
+    pub const PRIMARY_BTN_BORDER: Rgb = Rgb::rgb(80, 87, 104);
+    pub const PRIMARY_BTN_FG: Rgb = Rgb::rgb(250, 251, 254);
+    pub const PRIMARY_BTN_HOVER_BG: Rgb = Rgb::rgb(54, 60, 74);
+    pub const PRIMARY_BTN_HOVER_BORDER: Rgb = Rgb::rgb(106, 114, 136);
     pub const PRIMARY_BTN_HOVER_FG: Rgb = Rgb::rgb(255, 255, 255);
 
     pub const ROW_FOCUS_BG: Rgb = Rgb::rgb(18, 42, 70);
@@ -263,8 +265,165 @@ impl GdiplusGuard {
     }
 }
 
+struct GdipResourceCache {
+    font_family: *mut GpFontFamily,
+    fonts: Option<HashMap<(u32, bool), *mut GpFont>>,
+    formats: [*mut GpStringFormat; 6],
+    measure_fmt: *mut GpStringFormat,
+    logo_bmp: *mut c_void,
+}
+
+impl GdipResourceCache {
+    const fn new() -> Self {
+        Self {
+            font_family: std::ptr::null_mut(),
+            fonts: None,
+            formats: [std::ptr::null_mut(); 6],
+            measure_fmt: std::ptr::null_mut(),
+            logo_bmp: std::ptr::null_mut(),
+        }
+    }
+
+    unsafe fn ensure_family(&mut self) -> *mut GpFontFamily {
+        if self.font_family.is_null() {
+            let wname = to_wide("Segoe UI");
+            let _ = GdipCreateFontFamilyFromName(
+                wname.as_ptr(),
+                std::ptr::null_mut(),
+                &mut self.font_family,
+            );
+        }
+        self.font_family
+    }
+
+    unsafe fn get_font(&mut self, pt_size: f32, bold: bool) -> *mut GpFont {
+        let fam = self.ensure_family();
+        if fam.is_null() {
+            return std::ptr::null_mut();
+        }
+        let key = (pt_size.to_bits(), bold);
+        let map = self.fonts.get_or_insert_with(HashMap::new);
+        if let Some(&f) = map.get(&key) {
+            return f;
+        }
+        let style = if bold { 1 } else { 0 };
+        let mut font: *mut GpFont = std::ptr::null_mut();
+        if GdipCreateFont(fam, pt_size, style, UNIT_POINT, &mut font) == 0 && !font.is_null() {
+            if map.len() >= 64 {
+                for (_, old_f) in map.drain() {
+                    if !old_f.is_null() {
+                        GdipDeleteFont(old_f);
+                    }
+                }
+            }
+            map.insert(key, font);
+            font
+        } else {
+            std::ptr::null_mut()
+        }
+    }
+
+    unsafe fn get_format(&mut self, align: HAlign, ellipsis: bool) -> *mut GpStringFormat {
+        let idx = (align as usize) * 2 + (ellipsis as usize);
+        if !self.formats[idx].is_null() {
+            return self.formats[idx];
+        }
+        let mut fmt: *mut GpStringFormat = std::ptr::null_mut();
+        if GdipCreateStringFormat(0, 0, &mut fmt) == 0 && !fmt.is_null() {
+            GdipSetStringFormatAlign(
+                fmt,
+                match align {
+                    HAlign::Left => 0,
+                    HAlign::Center => 1,
+                    HAlign::Right => 2,
+                },
+            );
+            GdipSetStringFormatLineAlign(fmt, 1); // Middle
+            GdipSetStringFormatFlags(fmt, STRING_FORMAT_NO_WRAP);
+            if ellipsis {
+                GdipSetStringFormatTrimming(fmt, STRING_TRIM_ELLIPSIS_CHAR);
+            }
+            self.formats[idx] = fmt;
+            fmt
+        } else {
+            std::ptr::null_mut()
+        }
+    }
+
+    unsafe fn get_measure_format(&mut self) -> *mut GpStringFormat {
+        if !self.measure_fmt.is_null() {
+            return self.measure_fmt;
+        }
+        let mut fmt: *mut GpStringFormat = std::ptr::null_mut();
+        if GdipCreateStringFormat(0, 0, &mut fmt) == 0 && !fmt.is_null() {
+            GdipSetStringFormatFlags(fmt, STRING_FORMAT_NO_WRAP);
+            self.measure_fmt = fmt;
+            fmt
+        } else {
+            std::ptr::null_mut()
+        }
+    }
+
+    unsafe fn get_logo_bmp(&mut self, px: &'static [u8], sz: i32) -> *mut c_void {
+        if !self.logo_bmp.is_null() {
+            return self.logo_bmp;
+        }
+        let mut img: *mut c_void = std::ptr::null_mut();
+        // PixelFormat32bppARGB = 0x0026200A
+        if GdipCreateBitmapFromScan0(sz, sz, sz * 4, 0x0026200A, px.as_ptr(), &mut img) == 0
+            && !img.is_null()
+        {
+            self.logo_bmp = img;
+            img
+        } else {
+            std::ptr::null_mut()
+        }
+    }
+
+    unsafe fn clear(&mut self) {
+        if !self.logo_bmp.is_null() {
+            GdipDisposeImage(self.logo_bmp);
+            self.logo_bmp = std::ptr::null_mut();
+        }
+        if !self.measure_fmt.is_null() {
+            GdipDeleteStringFormat(self.measure_fmt);
+            self.measure_fmt = std::ptr::null_mut();
+        }
+        for slot in &mut self.formats {
+            if !slot.is_null() {
+                GdipDeleteStringFormat(*slot);
+                *slot = std::ptr::null_mut();
+            }
+        }
+        if let Some(map) = self.fonts.take() {
+            for (_, f) in map {
+                if !f.is_null() {
+                    GdipDeleteFont(f);
+                }
+            }
+        }
+        if !self.font_family.is_null() {
+            GdipDeleteFontFamily(self.font_family);
+            self.font_family = std::ptr::null_mut();
+        }
+    }
+}
+
+thread_local! {
+    static GDIP_CACHE: RefCell<GdipResourceCache> = const { RefCell::new(GdipResourceCache::new()) };
+}
+
+pub fn clear_gdip_cache() {
+    GDIP_CACHE.with(|cell| {
+        if let Ok(mut cache) = cell.try_borrow_mut() {
+            unsafe { cache.clear() };
+        }
+    });
+}
+
 impl Drop for GdiplusGuard {
     fn drop(&mut self) {
+        clear_gdip_cache();
         if self.token != 0 {
             unsafe { GdiplusShutdown(self.token) };
         }
@@ -277,11 +436,34 @@ pub struct Canvas {
     hbmp: HBITMAP,
     old_obj: *mut c_void,
     pub g: *mut GpGraphics,
-    font_family: *mut GpFontFamily,
     pub bits: *const u8,
+    pub width: i32,
+    pub height: i32,
 }
 
 impl Canvas {
+    pub fn ensure_cached(
+        slot: &mut Option<Canvas>,
+        target_dc: HDC,
+        width: i32,
+        height: i32,
+    ) -> Option<&Canvas> {
+        if width <= 0 || height <= 0 {
+            *slot = None;
+            return None;
+        }
+        let needs_new = match slot.as_ref() {
+            Some(c) => c.width != width || c.height != height,
+            None => true,
+        };
+        if needs_new {
+            *slot = Self::new(target_dc, width, height);
+        } else if let Some(c) = slot.as_ref() {
+            c.reset_clip();
+        }
+        slot.as_ref()
+    }
+
     pub fn new(target_dc: HDC, width: i32, height: i32) -> Option<Self> {
         if width <= 0 || height <= 0 {
             return None;
@@ -326,17 +508,14 @@ impl Canvas {
             GdipSetCompositingQuality(g, COMPOSITING_HIGH_QUALITY);
             GdipSetTextRenderingHint(g, TEXT_RENDER_CLEARTYPE_GRIDFIT);
 
-            let wname = to_wide("Segoe UI");
-            let mut font_family: *mut GpFontFamily = std::ptr::null_mut();
-            let _ = GdipCreateFontFamilyFromName(wname.as_ptr(), std::ptr::null_mut(), &mut font_family);
-
             Some(Self {
                 mem_dc,
                 hbmp,
                 old_obj,
                 g,
-                font_family,
                 bits: bits as *const u8,
+                width,
+                height,
             })
         }
     }
@@ -507,18 +686,17 @@ impl Canvas {
             }
             buf
         });
-        unsafe {
-            let mut img: *mut c_void = std::ptr::null_mut();
-            // PixelFormat32bppARGB = 0x0026200A
-            if GdipCreateBitmapFromScan0(SZ, SZ, SZ * 4, 0x0026200A, px.as_ptr(), &mut img) == 0
-                && !img.is_null()
-            {
-                let d = radius * 2.15;
-                GdipSetInterpolationMode(self.g, 7 /* HighQualityBicubic */);
-                GdipDrawImageRect(self.g, img, cx - d / 2.0, cy - d / 2.0, d, d);
-                GdipDisposeImage(img);
+        GDIP_CACHE.with(|cell| {
+            let mut cache = cell.borrow_mut();
+            unsafe {
+                let img = cache.get_logo_bmp(px.as_slice(), SZ);
+                if !img.is_null() {
+                    let d = radius * 2.15;
+                    GdipSetInterpolationMode(self.g, 7 /* HighQualityBicubic */);
+                    GdipDrawImageRect(self.g, img, cx - d / 2.0, cy - d / 2.0, d, d);
+                }
             }
-        }
+        });
     }
 
     /// Crisp vector icons for buttons and status rows.
@@ -737,77 +915,61 @@ impl Canvas {
         align: HAlign,
         ellipsis: bool,
     ) {
-        if text.is_empty() || self.font_family.is_null() {
+        if text.is_empty() {
             return;
         }
-        unsafe {
-            let style = if bold { 1 } else { 0 };
-            let mut font: *mut GpFont = std::ptr::null_mut();
-            GdipCreateFont(self.font_family, pt_size, style, UNIT_POINT, &mut font);
+        GDIP_CACHE.with(|cell| {
+            let mut cache = cell.borrow_mut();
+            unsafe {
+                let font = cache.get_font(pt_size, bold);
+                let fmt = cache.get_format(align, ellipsis);
+                if font.is_null() || fmt.is_null() {
+                    return;
+                }
+                let mut br: *mut GpBrush = std::ptr::null_mut();
+                GdipCreateSolidFill(color.to_gp(), &mut br);
 
-            let mut fmt: *mut GpStringFormat = std::ptr::null_mut();
-            GdipCreateStringFormat(0, 0, &mut fmt);
-            GdipSetStringFormatAlign(
-                fmt,
-                match align {
-                    HAlign::Left => 0,
-                    HAlign::Center => 1,
-                    HAlign::Right => 2,
-                },
-            );
-            GdipSetStringFormatLineAlign(fmt, 1); // Middle
-            GdipSetStringFormatFlags(fmt, STRING_FORMAT_NO_WRAP);
-            if ellipsis {
-                GdipSetStringFormatTrimming(fmt, STRING_TRIM_ELLIPSIS_CHAR);
+                let wtext = to_wide(text);
+                let len = (wtext.len() - 1) as i32;
+                GdipDrawString(self.g, wtext.as_ptr(), len, font, &r, fmt, br);
+
+                GdipDeleteBrush(br);
             }
-
-            let mut br: *mut GpBrush = std::ptr::null_mut();
-            GdipCreateSolidFill(color.to_gp(), &mut br);
-
-            let wtext = to_wide(text);
-            let len = (wtext.len() - 1) as i32;
-            GdipDrawString(self.g, wtext.as_ptr(), len, font, &r, fmt, br);
-
-            GdipDeleteBrush(br);
-            GdipDeleteStringFormat(fmt);
-            GdipDeleteFont(font);
-        }
+        });
     }
 
     pub fn measure_text_width(&self, text: &str, pt_size: f32, bold: bool) -> f32 {
-        if text.is_empty() || self.font_family.is_null() {
+        if text.is_empty() {
             return 0.0;
         }
-        unsafe {
-            let style = if bold { 1 } else { 0 };
-            let mut font: *mut GpFont = std::ptr::null_mut();
-            GdipCreateFont(self.font_family, pt_size, style, UNIT_POINT, &mut font);
-
-            let mut fmt: *mut GpStringFormat = std::ptr::null_mut();
-            GdipCreateStringFormat(0, 0, &mut fmt);
-            GdipSetStringFormatFlags(fmt, STRING_FORMAT_NO_WRAP);
-
-            let wtext = to_wide(text);
-            let len = (wtext.len() - 1) as i32;
-            let layout = RectF::new(0.0, 0.0, 4000.0, 200.0);
-            let mut bb = RectF::new(0.0, 0.0, 0.0, 0.0);
-            let mut fitted = 0;
-            let mut lines = 0;
-            GdipMeasureString(
-                self.g,
-                wtext.as_ptr(),
-                len,
-                font,
-                &layout,
-                fmt,
-                &mut bb,
-                &mut fitted,
-                &mut lines,
-            );
-            GdipDeleteStringFormat(fmt);
-            GdipDeleteFont(font);
-            bb.w
-        }
+        GDIP_CACHE.with(|cell| {
+            let mut cache = cell.borrow_mut();
+            unsafe {
+                let font = cache.get_font(pt_size, bold);
+                let fmt = cache.get_measure_format();
+                if font.is_null() || fmt.is_null() {
+                    return 0.0;
+                }
+                let wtext = to_wide(text);
+                let len = (wtext.len() - 1) as i32;
+                let layout = RectF::new(0.0, 0.0, 4000.0, 200.0);
+                let mut bb = RectF::new(0.0, 0.0, 0.0, 0.0);
+                let mut fitted = 0;
+                let mut lines = 0;
+                GdipMeasureString(
+                    self.g,
+                    wtext.as_ptr(),
+                    len,
+                    font,
+                    &layout,
+                    fmt,
+                    &mut bb,
+                    &mut fitted,
+                    &mut lines,
+                );
+                bb.w
+            }
+        })
     }
 
     pub fn draw_button(
@@ -986,9 +1148,6 @@ impl Canvas {
 impl Drop for Canvas {
     fn drop(&mut self) {
         unsafe {
-            if !self.font_family.is_null() {
-                GdipDeleteFontFamily(self.font_family);
-            }
             if !self.g.is_null() {
                 GdipDeleteGraphics(self.g);
             }
@@ -1000,5 +1159,61 @@ impl Drop for Canvas {
                 DeleteDC(self.mem_dc);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cached_canvas_reuses_resizes_and_clears_cleanly() {
+        let _gp = GdiplusGuard::init();
+        unsafe {
+            let screen = windows_sys::Win32::Graphics::Gdi::GetDC(std::ptr::null_mut());
+            assert!(!screen.is_null());
+            let mut slot: Option<Canvas> = None;
+            let (p1, w1, h1) = {
+                let c = Canvas::ensure_cached(&mut slot, screen, 120, 80).unwrap();
+                c.draw_text(
+                    "Test 123",
+                    RectF::new(0.0, 0.0, 100.0, 24.0),
+                    9.0,
+                    false,
+                    theme::TEXT,
+                    HAlign::Left,
+                    true,
+                );
+                let _ = c.measure_text_width("Test 123", 9.0, false);
+                (c.bits as usize, c.width, c.height)
+            };
+            assert_eq!((w1, h1), (120, 80));
+
+            let p2 = {
+                let c = Canvas::ensure_cached(&mut slot, screen, 120, 80).unwrap();
+                c.bits as usize
+            };
+            assert_eq!(p1, p2); // Reused exact same DIB buffer!
+
+            let (w3, h3) = {
+                let c = Canvas::ensure_cached(&mut slot, screen, 160, 96).unwrap();
+                (c.width, c.height)
+            };
+            assert_eq!((w3, h3), (160, 96));
+
+            drop(slot);
+            windows_sys::Win32::Graphics::Gdi::ReleaseDC(std::ptr::null_mut(), screen);
+        }
+        // Verify font cache stays strictly capped at <= 64 entries across many distinct sizes.
+        GDIP_CACHE.with(|cell| {
+            let mut cache = cell.borrow_mut();
+            for i in 0..80 {
+                let pt = 6.0 + (i as f32) * 0.25;
+                let _ = unsafe { cache.get_font(pt, false) };
+            }
+            let count = cache.fonts.as_ref().map_or(0, |m| m.len());
+            assert!(count <= 64, "font cache exceeded cap: {count}");
+        });
+        clear_gdip_cache();
     }
 }

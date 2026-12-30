@@ -156,6 +156,11 @@ pub enum PadAction {
 }
 
 impl PadAction {
+    #[inline]
+    pub const fn bit(self) -> u32 {
+        1u32 << (self as u32)
+    }
+
     pub const ALL: &'static [PadAction] = &[
         PadAction::ToggleOverlay,
         PadAction::RowUp,
@@ -210,6 +215,10 @@ pub struct ControllerBindings {
     /// Optional multi-key keyboard chords (e.g. `[F6, F7]` for GameSir G7 Pro `L5 + R5` mapped to two keys).
     #[serde(default)]
     pub key_chords: std::collections::HashMap<String, Vec<u32>>,
+    #[serde(skip)]
+    chord_cache: [SmallChord; 13],
+    #[serde(skip)]
+    chord_cache_valid: bool,
 }
 
 pub const DEFAULT_TOGGLE_KEY: u32 = (3 << 16) | 0x44; // Ctrl + Alt + D
@@ -258,7 +267,7 @@ impl Default for ControllerBindings {
     fn default() -> Self {
         let mut key_binds = std::collections::HashMap::new();
         key_binds.insert("ToggleOverlay".to_string(), DEFAULT_TOGGLE_KEY);
-        Self {
+        let mut out = Self {
             double_tap_down_toggle: false,
             toggle_overlay: default_toggle(),
             row_up: default_up(),
@@ -275,7 +284,11 @@ impl Default for ControllerBindings {
             reset_position: default_reset_pos(),
             key_binds,
             key_chords: std::collections::HashMap::new(),
-        }
+            chord_cache: [SmallChord::default(); 13],
+            chord_cache_valid: false,
+        };
+        out.rebuild_chord_cache();
+        out
     }
 }
 
@@ -342,18 +355,11 @@ impl ControllerBindings {
         self.key_binds.get(Self::action_key(a)).copied().unwrap_or(0)
     }
 
-    pub fn set_key(&mut self, a: PadAction, packed: u32) {
-        let k = Self::action_key(a).to_string();
-        self.key_chords.remove(&k);
-        if packed == 0 {
-            self.key_binds.remove(&k);
-        } else {
-            self.key_binds.insert(k, packed);
-        }
-    }
-
-    pub fn get_key_chord_small(&self, a: PadAction) -> SmallChord {
+    fn lookup_key_chord_uncached(&self, a: PadAction) -> SmallChord {
         let mut out = SmallChord::default();
+        if self.key_chords.is_empty() && self.key_binds.is_empty() {
+            return out;
+        }
         let k = Self::action_key(a);
         if let Some(ch) = self.key_chords.get(k) {
             for &v in ch.iter().take(4) {
@@ -366,12 +372,43 @@ impl ControllerBindings {
                 return out;
             }
         }
-        let single = self.get_key(a);
-        if single != 0 {
-            out.keys[0] = single;
-            out.len = 1;
+        if let Some(&single) = self.key_binds.get(k) {
+            if single != 0 {
+                out.keys[0] = single;
+                out.len = 1;
+            }
         }
         out
+    }
+
+    pub fn rebuild_chord_cache(&mut self) {
+        let mut cache = [SmallChord::default(); 13];
+        if !self.key_chords.is_empty() || !self.key_binds.is_empty() {
+            for &a in PadAction::ALL {
+                cache[a as usize] = self.lookup_key_chord_uncached(a);
+            }
+        }
+        self.chord_cache = cache;
+        self.chord_cache_valid = true;
+    }
+
+    pub fn set_key(&mut self, a: PadAction, packed: u32) {
+        let k = Self::action_key(a).to_string();
+        self.key_chords.remove(&k);
+        if packed == 0 {
+            self.key_binds.remove(&k);
+        } else {
+            self.key_binds.insert(k, packed);
+        }
+        self.rebuild_chord_cache();
+    }
+
+    #[inline]
+    pub fn get_key_chord_small(&self, a: PadAction) -> SmallChord {
+        if self.chord_cache_valid {
+            return self.chord_cache[a as usize];
+        }
+        self.lookup_key_chord_uncached(a)
     }
 
     pub fn get_key_chord(&self, a: PadAction) -> Vec<u32> {
@@ -390,6 +427,7 @@ impl ControllerBindings {
             self.key_binds.remove(&k);
             self.key_chords.insert(k, vks);
         }
+        self.rebuild_chord_cache();
     }
 
     pub fn format_key_chord(vks: &[u32]) -> String {
@@ -506,7 +544,8 @@ impl ControllerBindings {
 
     pub fn load() -> Self {
         if let Ok(text) = fs::read_to_string(Self::db_path()) {
-            if let Ok(b) = serde_json::from_str::<Self>(text.trim_start_matches('\u{feff}')) {
+            if let Ok(mut b) = serde_json::from_str::<Self>(text.trim_start_matches('\u{feff}')) {
+                b.rebuild_chord_cache();
                 return b;
             }
         }
@@ -584,6 +623,47 @@ mod tests {
         let mut b3 = b2;
         b3.set_key(PadAction::ResetSlider, 0x08);
         assert_eq!(b3.format_action(PadAction::ResetSlider), "Backspace");
+    }
+
+    #[test]
+    fn chord_cache_stays_in_sync_across_mutators_and_serde() {
+        let mut b = ControllerBindings::default();
+        assert!(b.chord_cache_valid);
+        assert_eq!(
+            b.get_key_chord_small(PadAction::ToggleOverlay).as_slice(),
+            &[DEFAULT_TOGGLE_KEY]
+        );
+        assert!(b.get_key_chord_small(PadAction::ResetSlider).is_empty());
+
+        b.set_key_chord(PadAction::ToggleOverlay, vec![0x75, 0x76]);
+        assert_eq!(
+            b.get_key_chord_small(PadAction::ToggleOverlay).as_slice(),
+            &[0x75, 0x76]
+        );
+        b.set_key(PadAction::ResetSlider, 0x20);
+        assert_eq!(b.get_key_chord_small(PadAction::ResetSlider).as_slice(), &[0x20]);
+        b.set_key(PadAction::ResetSlider, 0);
+        assert!(b.get_key_chord_small(PadAction::ResetSlider).is_empty());
+
+        let json = serde_json::to_string(&b).unwrap();
+        let mut de: ControllerBindings = serde_json::from_str(&json).unwrap();
+        assert!(!de.chord_cache_valid);
+        assert_eq!(
+            de.get_key_chord_small(PadAction::ToggleOverlay).as_slice(),
+            &[0x75, 0x76]
+        );
+        de.rebuild_chord_cache();
+        assert!(de.chord_cache_valid);
+        assert_eq!(
+            de.get_key_chord_small(PadAction::ToggleOverlay).as_slice(),
+            &[0x75, 0x76]
+        );
+        de.reset_defaults();
+        assert!(de.chord_cache_valid);
+        assert_eq!(
+            de.get_key_chord_small(PadAction::ToggleOverlay).as_slice(),
+            &[DEFAULT_TOGGLE_KEY]
+        );
     }
 
     #[test]

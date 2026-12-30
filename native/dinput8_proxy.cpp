@@ -16,6 +16,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define DIRECTINPUT_VERSION 0x0800
 #include <windows.h>
+#include <intrin.h>
 #include <dinput.h>
 #include <math.h>
 #include <stdint.h>
@@ -45,6 +46,7 @@ static wchar_t g_logPath[MAX_PATH] = {};
 
 static SRWLOCK            g_cfgLock       = SRWLOCK_INIT;
 static AntiDeadzoneConfig g_cfg           = { 1, SHAPE_CIRCLE, 0.0f, 0.0f, 0.0f, 0.0f, 0 };
+static volatile LONG      g_cfgSeq        = 0;
 static volatile LONG64    g_lastStatTick  = 0;
 static FILETIME           g_lastWriteTime = {};
 static DWORD              g_lastFileSize  = 0xFFFFFFFF;
@@ -57,6 +59,7 @@ static SRWLOCK            g_blockLock        = SRWLOCK_INIT;
 static HANDLE             g_hBlockMap        = NULL;
 static volatile LONG*     g_pBlockFlag       = NULL;
 static volatile LONG      g_hasConfigGen     = 0;
+static volatile LONG      g_hasLiveCfg       = 0;
 static volatile LONG64    g_lastBlockTryTick = 0;
 static volatile LONG      g_blockRetryMs     = 500;
 static volatile LONG      g_selfPinned       = 0;
@@ -142,16 +145,25 @@ static float ReadIniPercent(const wchar_t* key, const wchar_t* defStr) {
     return ClampF((float)val, 0.0f, 100.0f);
 }
 
+static inline LONG ReadAtomic32(volatile LONG* p) { return *p; }
+static inline LONG64 ReadAtomic64(volatile LONG64* p) {
+#if defined(_WIN64)
+    return *p;
+#else
+    return InterlockedCompareExchange64(p, 0, 0);
+#endif
+}
+
 static void EnsureBlockMapping() {
     if (*(volatile LONG* const*)&g_pBlockFlag != NULL) return;
     LONGLONG now = (LONGLONG)GetTickCount64();
-    if (now - InterlockedCompareExchange64(&g_lastBlockTryTick, 0, 0) < InterlockedCompareExchange(&g_blockRetryMs, 0, 0)) return;
+    if (now - ReadAtomic64(&g_lastBlockTryTick) < ReadAtomic32(&g_blockRetryMs)) return;
 
     AcquireSRWLockExclusive(&g_blockLock);
     if (!g_pBlockFlag) {
         now = (LONGLONG)GetTickCount64();
-        LONG retryMs = InterlockedCompareExchange(&g_blockRetryMs, 0, 0);
-        if (now - InterlockedCompareExchange64(&g_lastBlockTryTick, 0, 0) >= retryMs) {
+        LONG retryMs = ReadAtomic32(&g_blockRetryMs);
+        if (now - ReadAtomic64(&g_lastBlockTryTick) >= retryMs) {
             InterlockedExchange64(&g_lastBlockTryTick, now);
             HANDLE h = OpenFileMappingW(FILE_MAP_READ, FALSE, L"Local\\AntiDeadzone_BlockInput");
             if (h) {
@@ -159,8 +171,10 @@ static void EnsureBlockMapping() {
                 if (view) {
                     MEMORY_BASIC_INFORMATION mbi = {};
                     LONG hasGen = (VirtualQuery(view, &mbi, sizeof(mbi)) && mbi.RegionSize >= sizeof(LONG) * 2) ? 1 : 0;
+                    LONG hasLive = (hasGen && mbi.RegionSize >= sizeof(LONG) * 10) ? 1 : 0;
                     g_hBlockMap = h;
                     InterlockedExchange(&g_hasConfigGen, hasGen);
+                    InterlockedExchange(&g_hasLiveCfg, hasLive);
                     InterlockedExchange(&g_blockRetryMs, 500);
                     InterlockedExchangePointer((PVOID*)&g_pBlockFlag, view);
                 } else {
@@ -187,6 +201,73 @@ static LONG GetSharedConfigGen() {
     volatile LONG* p = *(volatile LONG* const*)&g_pBlockFlag;
     if (!p || g_hasConfigGen == 0) return -1;
     return p[1];
+}
+
+static float DecodeLiveFloat(LONG bits, float hi) {
+    float v = 0.0f;
+    memcpy(&v, &bits, sizeof(v));
+    if (isnan(v) || isinf(v)) return 0.0f;
+    return ClampF(v, 0.0f, hi);
+}
+
+static bool ReadLivePreviewConfig(AntiDeadzoneConfig* outCfg, float scale) {
+    volatile LONG* p = *(volatile LONG* const*)&g_pBlockFlag;
+    uint32_t myHash = g_cachedDirHash;
+    if (!p || g_hasLiveCfg == 0 || myHash == 0 || (uint32_t)p[3] != myHash) return false;
+
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        LONG seq1 = p[2];
+        if (seq1 == 0) return false;
+        if ((seq1 & 1) != 0) {
+            _mm_pause();
+            continue;
+        }
+        _ReadBarrier();
+        if ((uint32_t)p[3] != myHash) return false;
+        LONG en    = p[4];
+        LONG shape = p[5];
+        LONG bLAd  = p[6];
+        LONG bLBuf = p[7];
+        LONG bRAd  = p[8];
+        LONG bRBuf = p[9];
+        _ReadBarrier();
+        if (p[2] == seq1) {
+            float lAd  = DecodeLiveFloat(bLAd, 100.0f);
+            float lBuf = DecodeLiveFloat(bLBuf, 50.0f);
+            float rAd  = DecodeLiveFloat(bRAd, 100.0f);
+            float rBuf = DecodeLiveFloat(bRBuf, 50.0f);
+            outCfg->enabled     = en ? 1 : 0;
+            outCfg->shape       = (shape == SHAPE_CROSS || shape == SHAPE_SQUARE) ? (int)shape : SHAPE_CIRCLE;
+            outCfg->leftAntiDz  = (lAd  / 100.0f) * scale;
+            outCfg->leftBuffer  = (lBuf / 100.0f) * scale;
+            outCfg->rightAntiDz = (rAd  / 100.0f) * scale;
+            outCfg->rightBuffer = (rBuf / 100.0f) * scale;
+            return true;
+        }
+    }
+    return false;
+}
+
+static AntiDeadzoneConfig ReadIniConfigSnapshot() {
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        LONG s1 = ReadAtomic32(&g_cfgSeq);
+        if ((s1 & 1) == 0) {
+            _ReadBarrier();
+            AntiDeadzoneConfig cfg = g_cfg;
+            _ReadBarrier();
+            if (ReadAtomic32(&g_cfgSeq) == s1) return cfg;
+        }
+    }
+    AcquireSRWLockShared(&g_cfgLock);
+    AntiDeadzoneConfig cfg = g_cfg;
+    ReleaseSRWLockShared(&g_cfgLock);
+    return cfg;
+}
+
+static AntiDeadzoneConfig GetEffectiveConfig() {
+    AntiDeadzoneConfig cfg = ReadIniConfigSnapshot();
+    ReadLivePreviewConfig(&cfg, 1.0f);
+    return cfg;
 }
 
 static void InitCentralMeta(const wchar_t* dllDir) {
@@ -286,7 +367,7 @@ static void ReloadConfigIfNeeded(bool force) {
             if (!genChanged) return;
         } else {
             LONGLONG now = (LONGLONG)GetTickCount64();
-            if ((now - InterlockedCompareExchange64(&g_lastStatTick, 0, 0)) < 500) return;
+            if ((now - ReadAtomic64(&g_lastStatTick)) < 500) return;
         }
     }
 
@@ -326,6 +407,7 @@ static void ReloadConfigIfNeeded(bool force) {
     }
     if (!exists) {
         if (g_iniLoadedOnce == 0 || g_lastFileSize != 0xFFFFFFFE) {
+            InterlockedIncrement(&g_cfgSeq);
             g_cfg.enabled     = 0;
             g_cfg.shape       = SHAPE_CIRCLE;
             g_cfg.leftAntiDz  = 0.0f;
@@ -333,6 +415,7 @@ static void ReloadConfigIfNeeded(bool force) {
             g_cfg.rightAntiDz = 0.0f;
             g_cfg.rightBuffer = 0.0f;
             g_cfg.logEnabled  = 0;
+            InterlockedIncrement(&g_cfgSeq);
             g_lastFileSize    = 0xFFFFFFFE;
         }
         if (curGen >= 0) InterlockedExchange(&g_lastConfigGen, curGen);
@@ -362,6 +445,7 @@ static void ReloadConfigIfNeeded(bool force) {
         float rAd  = ReadIniPercent(L"RightAntiDeadzone", L"0.0");
         float rBuf = ReadIniPercent(L"RightBuffer", L"0.0");
 
+        InterlockedIncrement(&g_cfgSeq);
         g_cfg.enabled     = enabled ? 1 : 0;
         g_cfg.shape       = shape;
         g_cfg.leftAntiDz  = lAd  / 100.0f;
@@ -369,6 +453,7 @@ static void ReloadConfigIfNeeded(bool force) {
         g_cfg.rightAntiDz = rAd  / 100.0f;
         g_cfg.rightBuffer = rBuf / 100.0f;
         g_cfg.logEnabled  = logEn ? 1 : 0;
+        InterlockedIncrement(&g_cfgSeq);
 
         if (g_cfg.logEnabled) {
             wchar_t msg[256];
@@ -502,7 +587,22 @@ static unsigned       g_createCount       = 0;
 static DiDevVtblEntry g_devVtblEntries[8] = {};
 static unsigned       g_devVtblCount      = 0;
 static DiDeviceRecord g_devices[64]       = {};
+static volatile LONG  g_devicesHighWater  = 0;
+static volatile LONG  g_devicesActiveCount = 0;
 static volatile LONG  g_loggedDiHit       = 0;
+
+static void RebuildDiDeviceHighWaterLocked() {
+    LONG hw = 0;
+    LONG count = 0;
+    for (unsigned i = 0; i < _countof(g_devices); ++i) {
+        if (g_devices[i].active) {
+            hw = (LONG)(i + 1);
+            count++;
+        }
+    }
+    g_devicesHighWater = hw;
+    g_devicesActiveCount = count;
+}
 
 static FARPROC ResolveDiWithFallback(HMODULE primary, HMODULE fallback, const char* name) {
     FARPROC p = primary ? GetProcAddress(primary, name) : NULL;
@@ -705,13 +805,17 @@ static ULONG STDMETHODCALLTYPE Hook_DevRelease(void* device) {
     ULONG refs = v.origRelease(device);
     if (refs == 0) {
         AcquireSRWLockExclusive(&g_diLock);
-        for (unsigned i = 0; i < _countof(g_devices); ++i) {
+        unsigned hw = (unsigned)ReadAtomic32(&g_devicesHighWater);
+        bool removed = false;
+        for (unsigned i = 0; i < hw; ++i) {
             if (g_devices[i].active && g_devices[i].device == device) {
                 g_devices[i].active = false;
                 g_devices[i].device = NULL;
+                removed = true;
                 break;
             }
         }
+        if (removed) RebuildDiDeviceHighWaterLocked();
         ReleaseSRWLockExclusive(&g_diLock);
     }
     return refs;
@@ -726,7 +830,8 @@ static HRESULT STDMETHODCALLTYPE Hook_DevSetProperty(void* device, REFGUID rguid
         const DIPROPRANGE* pr = (const DIPROPRANGE*)pdiph;
         if (pr->lMax > pr->lMin) {
             AcquireSRWLockExclusive(&g_diLock);
-            for (unsigned i = 0; i < _countof(g_devices); ++i) {
+            unsigned hw = (unsigned)ReadAtomic32(&g_devicesHighWater);
+            for (unsigned i = 0; i < hw; ++i) {
                 if (!g_devices[i].active || g_devices[i].device != device) continue;
                 if (pr->diph.dwHow == DIPH_DEVICE) {
                     for (int a = 0; a < 6; ++a) {
@@ -770,6 +875,8 @@ static HRESULT STDMETHODCALLTYPE Hook_DevGetDeviceState(void* device, DWORD cbDa
         return hr;
     }
 
+    if (ReadAtomic32(&g_devicesActiveCount) == 0) return hr;
+
     bool tracked      = false;
     bool isSony       = false;
     bool isUnicode    = false;
@@ -777,7 +884,8 @@ static HRESULT STDMETHODCALLTYPE Hook_DevGetDeviceState(void* device, DWORD cbDa
     bool explicitMask[6] = {};
     DiAxisRange axes[6]  = {};
     AcquireSRWLockShared(&g_diLock);
-    for (unsigned i = 0; i < _countof(g_devices); ++i) {
+    unsigned hw = (unsigned)ReadAtomic32(&g_devicesHighWater);
+    for (unsigned i = 0; i < hw; ++i) {
         if (g_devices[i].active && g_devices[i].device == device) {
             tracked   = true;
             isSony    = g_devices[i].isSony;
@@ -795,7 +903,8 @@ static HRESULT STDMETHODCALLTYPE Hook_DevGetDeviceState(void* device, DWORD cbDa
     if (needQuery) {
         QueryDeviceAxisRanges(device, isUnicode, axes, explicitMask);
         AcquireSRWLockExclusive(&g_diLock);
-        for (unsigned i = 0; i < _countof(g_devices); ++i) {
+        unsigned hw2 = (unsigned)ReadAtomic32(&g_devicesHighWater);
+        for (unsigned i = 0; i < hw2; ++i) {
             if (g_devices[i].active && g_devices[i].device == device) {
                 for (int a = 0; a < 6; ++a) {
                     if (!g_devices[i].axisExplicit[a]) {
@@ -813,9 +922,7 @@ static HRESULT STDMETHODCALLTYPE Hook_DevGetDeviceState(void* device, DWORD cbDa
 
     LONG blockMask = GetOverlayBlockMask();
     ReloadConfigIfNeeded(false);
-    AcquireSRWLockShared(&g_cfgLock);
-    AntiDeadzoneConfig cfg = g_cfg;
-    ReleaseSRWLockShared(&g_cfgLock);
+    AntiDeadzoneConfig cfg = GetEffectiveConfig();
 
     TransformDInputState(cbData, lpvData, isSony, axes, cfg, blockMask);
 
@@ -875,6 +982,7 @@ static void AttachDInputDevice(void* device, bool isUnicode) {
         g_devices[slotIdx].active       = true;
         memset(g_devices[slotIdx].axisExplicit, 0, sizeof(g_devices[slotIdx].axisExplicit));
         memcpy(g_devices[slotIdx].axes, axes, sizeof(axes));
+        RebuildDiDeviceHighWaterLocked();
     }
 
     bool seenVtbl = false;

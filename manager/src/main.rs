@@ -260,6 +260,8 @@ struct AppState {
     pending_cfg: Option<(GameEntry, AntiDeadzoneSettings)>,
     pending_hdr_nits: Option<f32>,
     pending_overlay_scale: Option<f32>,
+    cached_canvas: RefCell<Option<Canvas>>,
+    last_overlay_miss_rescan: Option<Instant>,
     really_exiting: bool,
     tray_added: bool,
     tray_retry_left: u8,
@@ -1168,6 +1170,7 @@ impl AppState {
         self.vac_map_cache = None;
         anticheat::clear_vac_map_cache();
         self.clear_drag_select();
+        *self.cached_canvas.borrow_mut() = None;
         if self.sort_mode < 4 {
             self.last_played_ts.clear();
         }
@@ -1188,11 +1191,13 @@ impl AppState {
         self.ac_cache.shrink_to_fit();
         if !self.overlay.visible {
             self.overlay.release_hdr();
+            self.overlay.release_canvas();
         }
         if !self.overlay.visible
             && !self.main_hwnd.is_null()
             && unsafe { IsWindowVisible(self.main_hwnd) == 0 }
         {
+            gfx::clear_gdip_cache();
             #[link(name = "kernel32")]
             extern "system" {
                 fn GetCurrentProcess() -> isize;
@@ -1280,7 +1285,7 @@ impl AppState {
             let hidden = load_hidden_games();
             let exists_flags: Vec<bool> = games.iter().map(|g| g.has_executable()).collect();
             let has_profile_flags = load_profile_flags_for(&games, &exists_flags);
-            let (added, upgraded, pending) = core::auto_install_missing_with(
+            let (added, upgraded, pending, sync_installed) = core::auto_install_missing_with_status(
                 &games,
                 &mut ac_cache,
                 &awacy,
@@ -1300,7 +1305,11 @@ impl AppState {
             let mut hidden_flags = Vec::with_capacity(games.len());
             for (i, g) in games.iter().enumerate() {
                 let ex = exists_flags[i];
-                let mut inst = find_installed_dll(&g.install_path).is_some();
+                let mut inst = if ex {
+                    sync_installed.get(i).copied().unwrap_or(false)
+                } else {
+                    find_installed_dll(&g.install_path).is_some()
+                };
                 if !ex && inst {
                     uninstall(&g.install_path);
                     inst = find_installed_dll(&g.install_path).is_some();
@@ -1766,6 +1775,7 @@ impl AppState {
                 write_config_for_game(&g, &s);
                 self.input_block.bump_config_gen();
             }
+            self.input_block.clear_live_preview();
         }
     }
 
@@ -1803,6 +1813,7 @@ impl AppState {
                 OverlayAction::None => {}
                 OverlayAction::SettingsChanged(s) => {
                     if let Some(g) = self.overlay.game.clone() {
+                        self.input_block.set_live_preview(&g.install_path, &s);
                         self.pending_cfg = Some((g, s));
                         unsafe {
                             SetTimer(self.main_hwnd, TIMER_CONFIG_DEBOUNCE, 100, None);
@@ -2289,7 +2300,18 @@ impl AppState {
         self.flush_pending_cfg();
         // Use cached RHI game list (kept fresh by background watcher) — zero disk scan spike on open!
         let active = find_active_game(&self.all_games).or_else(|| {
-            self.all_games = load_all_games();
+            let allow_rescan = self
+                .last_overlay_miss_rescan
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(20));
+            if !allow_rescan {
+                return None;
+            }
+            self.last_overlay_miss_rescan = Some(Instant::now());
+            let fresh = load_all_games();
+            if fresh == self.all_games {
+                return None;
+            }
+            self.all_games = fresh;
             self.rebuild_filter();
             find_active_game(&self.all_games)
         });
@@ -2343,7 +2365,8 @@ impl AppState {
     }
 
     fn paint_main(&self, target_dc: HDC) -> bool {
-        let Some(c) = Canvas::new(target_dc, self.width, self.height) else {
+        let mut canvas_slot = self.cached_canvas.borrow_mut();
+        let Some(c) = Canvas::ensure_cached(&mut canvas_slot, target_dc, self.width, self.height) else {
             return false;
         };
         c.clear(theme::SURFACE);
@@ -2427,7 +2450,7 @@ impl AppState {
                 );
                 let v = self.settings_view();
                 self.settings
-                    .paint_body(&c, self.width, self.height, self.scale, &v, &self.updater);
+                    .paint_body(c, self.width, self.height, self.scale, &v, &self.updater);
             } else if self.active_page == ActivePage::HiddenRhi {
                 c.draw_text(
                     "Hidden RHI Games",
@@ -2465,16 +2488,33 @@ impl AppState {
                     HAlign::Left,
                     true,
                 );
-                let ra_active = self.hover_id == 11 || self.hidden_bottom_focus;
+                let ra_hov = self.hover_id == 11;
+                let ra_focused = self.hidden_bottom_focus;
                 if total_rows > 0 {
                     c.draw_button(
                         ra,
                         self.p(6),
                         "Restore all",
                         IconKind::None,
-                        if ra_active { theme::PRIMARY_BTN_HOVER_BG } else { theme::PRIMARY_BTN_BG },
-                        Some(if ra_active { theme::PRIMARY_BTN_HOVER_BORDER } else { theme::PRIMARY_BTN_BORDER }),
-                        if ra_active { theme::PRIMARY_BTN_HOVER_FG } else { theme::PRIMARY_BTN_FG },
+                        if ra_hov {
+                            theme::PRIMARY_BTN_HOVER_BG
+                        } else if ra_focused {
+                            theme::BTN_FOCUS_BG
+                        } else {
+                            theme::PRIMARY_BTN_BG
+                        },
+                        Some(if ra_focused {
+                            theme::BTN_FOCUS_BORDER
+                        } else if ra_hov {
+                            theme::PRIMARY_BTN_HOVER_BORDER
+                        } else {
+                            theme::PRIMARY_BTN_BORDER
+                        }),
+                        if ra_hov || ra_focused {
+                            theme::PRIMARY_BTN_HOVER_FG
+                        } else {
+                            theme::PRIMARY_BTN_FG
+                        },
                         8.5,
                         true,
                         self.scale,
@@ -2646,7 +2686,7 @@ impl AppState {
                 );
                 self.mapping
                     .paint_body(
-                        &c,
+                        c,
                         self.width,
                         self.height,
                         self.scale,
@@ -2951,7 +2991,6 @@ impl AppState {
             let right_anchor = if exists { br.x } else { rr_btn.x };
             let ac_space = if is_ac { ac_gap + ac_w } else { 0.0 };
             let max_name_w = (right_anchor - text_x - self.p(10) - ac_space).max(self.p(40));
-            let measured_name_w = c.measure_text_width(&g.name, 9.75, false).min(max_name_w);
             let name_h = (row_h - 1) as f32;
             c.draw_text(
                 &g.name,
@@ -2967,6 +3006,7 @@ impl AppState {
                 true,
             );
             if is_ac {
+                let measured_name_w = c.measure_text_width(&g.name, 9.75, false).min(max_name_w);
                 let bx = text_x + measured_name_w + ac_gap;
                 let by = y as f32 + ((row_h - 1) as f32 - ac_h) * 0.5;
                 let badge_r = RectF::new(bx, by, ac_w, ac_h);
@@ -3392,11 +3432,29 @@ unsafe extern "system" fn fg_event_proc(
 }
 
 static RHI_WATCHER_GEN: AtomicU64 = AtomicU64::new(0);
+static RHI_STOP_LOCK: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
+
+fn signal_rhi_watcher_stop() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetEvent(h_event: *mut std::ffi::c_void) -> i32;
+    }
+    let guard = RHI_STOP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let ev = *guard;
+    if ev != 0 {
+        unsafe {
+            SetEvent(ev as *mut std::ffi::c_void);
+        }
+    }
+}
 
 fn apply_rhi_sync_toggle(hwnd: HWND, enable: bool) {
     set_rhi_sync_enabled(enable);
     if enable {
         spawn_rhi_watcher(hwnd);
+    } else {
+        RHI_WATCHER_GEN.fetch_add(1, Ordering::SeqCst);
+        signal_rhi_watcher_stop();
     }
     let mut search_vis: Option<(HWND, bool)> = None;
     APP.with(|cell| {
@@ -3454,15 +3512,84 @@ fn apply_rhi_sync_toggle(hwnd: HWND, enable: bool) {
 fn spawn_rhi_watcher(main_hwnd: HWND) {
     let hwnd_val = main_hwnd as usize;
     let my_gen = RHI_WATCHER_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    signal_rhi_watcher_stop();
     std::thread::spawn(move || {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentThread() -> isize;
+            fn SetThreadPriority(h_thread: isize, n_priority: i32) -> i32;
+            fn CreateEventW(
+                attrs: *const std::ffi::c_void,
+                manual_reset: i32,
+                initial_state: i32,
+                name: *const u16,
+            ) -> *mut std::ffi::c_void;
+            fn WaitForSingleObject(h: isize, ms: u32) -> u32;
+            fn WaitForMultipleObjects(
+                n_count: u32,
+                handles: *const *mut std::ffi::c_void,
+                wait_all: i32,
+                ms: u32,
+            ) -> u32;
+            fn FindFirstChangeNotificationW(
+                path: *const u16,
+                watch_subtree: i32,
+                filter: u32,
+            ) -> *mut std::ffi::c_void;
+            fn FindNextChangeNotification(h: *mut std::ffi::c_void) -> i32;
+            fn FindCloseChangeNotification(h: *mut std::ffi::c_void) -> i32;
+            fn CloseHandle(h: *mut std::ffi::c_void) -> i32;
+        }
+        const INVALID_HANDLE: *mut std::ffi::c_void = -1isize as *mut std::ffi::c_void;
+        const WAIT_OBJECT_0: u32 = 0;
+        const FILE_NOTIFY_CHANGE_FILE_NAME: u32 = 0x0000_0001;
+        const FILE_NOTIFY_CHANGE_SIZE: u32 = 0x0000_0008;
+        const FILE_NOTIFY_CHANGE_LAST_WRITE: u32 = 0x0000_0010;
+        const NOTIFY_MASK: u32 =
+            FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE;
+
         unsafe {
-            #[link(name = "kernel32")]
-            extern "system" {
-                fn GetCurrentThread() -> isize;
-                fn SetThreadPriority(h_thread: isize, n_priority: i32) -> i32;
-            }
             SetThreadPriority(GetCurrentThread(), -15 /* THREAD_PRIORITY_IDLE */);
         }
+        let stop_ev = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        if stop_ev.is_null() {
+            return;
+        }
+        // Only register as the active stop handle if we are still the latest generation.
+        {
+            let mut stop_slot = RHI_STOP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            if RHI_WATCHER_GEN.load(Ordering::Acquire) != my_gen {
+                unsafe { CloseHandle(stop_ev); }
+                return;
+            }
+            *stop_slot = stop_ev as usize;
+        }
+        struct StopGuard {
+            ev: *mut std::ffi::c_void,
+            notif: *mut std::ffi::c_void,
+            close_fn: unsafe extern "system" fn(*mut std::ffi::c_void) -> i32,
+            close_notif_fn: unsafe extern "system" fn(*mut std::ffi::c_void) -> i32,
+        }
+        impl Drop for StopGuard {
+            fn drop(&mut self) {
+                if !self.notif.is_null() && self.notif != (-1isize as *mut std::ffi::c_void) {
+                    unsafe { (self.close_notif_fn)(self.notif); }
+                }
+                let mut stop_slot = RHI_STOP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                if *stop_slot == self.ev as usize {
+                    *stop_slot = 0;
+                }
+                unsafe { (self.close_fn)(self.ev); }
+            }
+        }
+        let mut guard = StopGuard {
+            ev: stop_ev,
+            notif: std::ptr::null_mut(),
+            close_fn: CloseHandle,
+            close_notif_fn: FindCloseChangeNotification,
+        };
+        let mut watched_dir: Option<std::path::PathBuf> = None;
+
         let fast_files = || {
             let library = core::rhi_library_path_fast();
             let dir = library
@@ -3504,8 +3631,53 @@ fn spawn_rhi_watcher(main_hwnd: HWND) {
         let mut last_fg = fg_pid();
         let mut poll_burst: u8 = if tracker.is_empty() { 0 } else { 4 };
         loop {
-            let sleep_ms = if poll_burst > 0 { 1000 } else { 2000 };
-            std::thread::sleep(Duration::from_millis(sleep_ms));
+            if !core::is_rhi_sync_enabled() || RHI_WATCHER_GEN.load(Ordering::Relaxed) != my_gen {
+                return;
+            }
+            if tracker.is_empty() && last_meta[0].is_some() {
+                // Event-driven idle wait via FindFirstChangeNotificationW: 0 wakeups & 0 disk checks until RHI writes.
+                let cur_dir = files[0].parent().map(Path::to_path_buf);
+                if cur_dir != watched_dir || guard.notif.is_null() || guard.notif == INVALID_HANDLE {
+                    if !guard.notif.is_null() && guard.notif != INVALID_HANDLE {
+                        unsafe { FindCloseChangeNotification(guard.notif); }
+                        guard.notif = std::ptr::null_mut();
+                    }
+                    watched_dir = cur_dir.clone();
+                    if let Some(d) = cur_dir.as_ref().filter(|p| p.is_dir()) {
+                        let wdir = core::to_wide(&d.to_string_lossy());
+                        guard.notif = unsafe {
+                            FindFirstChangeNotificationW(wdir.as_ptr(), 0, NOTIFY_MASK)
+                        };
+                    }
+                }
+                if !guard.notif.is_null() && guard.notif != INVALID_HANDLE {
+                    let wait_handles = [guard.notif, stop_ev];
+                    let res = unsafe {
+                        WaitForMultipleObjects(2, wait_handles.as_ptr(), 0, u32::MAX)
+                    };
+                    if res != WAIT_OBJECT_0 {
+                        return;
+                    }
+                    let _ = unsafe { FindNextChangeNotification(guard.notif) };
+                    // Brief coalesce delay so back-to-back file writes trigger a single diff check.
+                    if unsafe { WaitForSingleObject(stop_ev as isize, 50) } == WAIT_OBJECT_0 {
+                        return;
+                    }
+                } else if unsafe { WaitForSingleObject(stop_ev as isize, 5000) } == WAIT_OBJECT_0 {
+                    return;
+                }
+            } else {
+                let sleep_ms = if poll_burst > 0 {
+                    1000
+                } else if !tracker.is_empty() {
+                    2000
+                } else {
+                    5000
+                };
+                if unsafe { WaitForSingleObject(stop_ev as isize, sleep_ms) } == WAIT_OBJECT_0 {
+                    return;
+                }
+            }
             if !core::is_rhi_sync_enabled() || RHI_WATCHER_GEN.load(Ordering::Relaxed) != my_gen {
                 return;
             }
@@ -6169,6 +6341,7 @@ unsafe extern "system" fn main_wnd_proc(
                     SWP_NOZORDER | 0x0010, /* SWP_NOACTIVATE */
                 );
             }
+            gfx::clear_gdip_cache();
             InvalidateRect(hwnd, std::ptr::null(), 0);
             return 0;
         }
@@ -6178,12 +6351,15 @@ unsafe extern "system" fn main_wnd_proc(
             KillTimer(hwnd, TIMER_LOG_COPIED);
             KillTimer(hwnd, TIMER_TRAY_RETRY);
             RHI_WATCHER_GEN.fetch_add(1, Ordering::SeqCst);
+            signal_rhi_watcher_stop();
             APP.with(|cell| {
                 if let Ok(mut opt) = cell.try_borrow_mut() {
                     if let Some(app) = opt.as_mut() {
                         app.controller.set_hid_active(false);
                         app.anim_gen_atomic.fetch_add(1, Ordering::Relaxed);
                         app.overlay.release_hdr();
+                        app.overlay.release_canvas();
+                        *app.cached_canvas.borrow_mut() = None;
                         app.updater.cancel();
                         app.flush_pending_writes();
                         if app.hotkey_ok {
@@ -7036,6 +7212,8 @@ fn main() {
             pending_cfg: None,
             pending_hdr_nits: None,
             pending_overlay_scale: None,
+            cached_canvas: RefCell::new(None),
+            last_overlay_miss_rescan: None,
             really_exiting: false,
             tray_added,
             tray_retry_left: if tray_added { 0 } else { 30 },
@@ -7088,6 +7266,9 @@ fn main() {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        APP.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
         diagnostics::record("shutdown", "clean");
         diagnostics::flush_to_disk();
     }

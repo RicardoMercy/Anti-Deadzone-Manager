@@ -1035,17 +1035,26 @@ impl SetupState {
         } else {
             "Install"
         };
+        let main_hov = !installing && self.hover_id == 4;
         c.draw_button(
             self.primary_btn_rect(),
             self.p(7),
             main_lbl,
-            if !installing && self.hover_id == 4 {
-                theme::ACCENT_HOVER
+            if main_hov {
+                theme::PRIMARY_BTN_HOVER_BG
             } else {
-                theme::ACCENT
+                theme::PRIMARY_BTN_BG
             },
-            None,
-            Rgb::rgb(255, 255, 255),
+            Some(if main_hov {
+                theme::PRIMARY_BTN_HOVER_BORDER
+            } else {
+                theme::PRIMARY_BTN_BORDER
+            }),
+            if main_hov {
+                theme::PRIMARY_BTN_HOVER_FG
+            } else {
+                theme::PRIMARY_BTN_FG
+            },
             9.25,
             true,
         );

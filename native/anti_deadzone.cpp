@@ -8,6 +8,7 @@
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <intrin.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -96,6 +97,7 @@ static PFN_XInputGetCapabilitiesEx         g_pGetCapabilitiesEx = NULL;
 
 static SRWLOCK            g_cfgLock = SRWLOCK_INIT;
 static AntiDeadzoneConfig g_cfg = { 1, SHAPE_CIRCLE, 0.0f, 0.0f, 0.0f, 0.0f, 0 };
+static volatile LONG      g_cfgSeq = 0;
 static volatile LONG64    g_lastStatTick = 0;
 static FILETIME           g_lastWriteTime = {};
 static DWORD              g_lastFileSize = 0xFFFFFFFF;
@@ -111,6 +113,7 @@ static SRWLOCK            g_blockLock = SRWLOCK_INIT;
 static HANDLE             g_hBlockMap = NULL;
 static volatile LONG*     g_pBlockFlag = NULL;
 static volatile LONG      g_hasConfigGen = 0;
+static volatile LONG      g_hasLiveCfg = 0;
 static volatile LONG64    g_lastBlockTryTick = 0;
 static volatile LONG      g_blockRetryMs = 500;
 static volatile LONG      g_selfPinned = 0;
@@ -125,17 +128,26 @@ static void PinSelfOnce() {
     }
 }
 
+static inline LONG ReadAtomic32(volatile LONG* p) { return *p; }
+static inline LONG64 ReadAtomic64(volatile LONG64* p) {
+#if defined(_WIN64)
+    return *p;
+#else
+    return InterlockedCompareExchange64(p, 0, 0);
+#endif
+}
+
 static void EnsureBlockMapping() {
     if (*(volatile LONG* const*)&g_pBlockFlag != NULL) return;
     LONGLONG now = (LONGLONG)GetTickCount64();
-    LONGLONG prev = InterlockedCompareExchange64(&g_lastBlockTryTick, 0, 0);
-    if (now - prev < InterlockedCompareExchange(&g_blockRetryMs, 0, 0)) return;
+    LONGLONG prev = (LONGLONG)ReadAtomic64(&g_lastBlockTryTick);
+    if (now - prev < ReadAtomic32(&g_blockRetryMs)) return;
 
     AcquireSRWLockExclusive(&g_blockLock);
     if (!g_pBlockFlag) {
         now = (LONGLONG)GetTickCount64();
-        LONG retryMs = InterlockedCompareExchange(&g_blockRetryMs, 0, 0);
-        if (now - InterlockedCompareExchange64(&g_lastBlockTryTick, 0, 0) >= retryMs) {
+        LONG retryMs = ReadAtomic32(&g_blockRetryMs);
+        if (now - ReadAtomic64(&g_lastBlockTryTick) >= retryMs) {
             InterlockedExchange64(&g_lastBlockTryTick, now);
             HANDLE h = OpenFileMappingW(FILE_MAP_READ, FALSE, L"Local\\AntiDeadzone_BlockInput");
             if (h) {
@@ -143,8 +155,10 @@ static void EnsureBlockMapping() {
                 if (view) {
                     MEMORY_BASIC_INFORMATION mbi = {};
                     LONG hasGen = (VirtualQuery(view, &mbi, sizeof(mbi)) && mbi.RegionSize >= sizeof(LONG) * 2) ? 1 : 0;
+                    LONG hasLive = (hasGen && mbi.RegionSize >= sizeof(LONG) * 10) ? 1 : 0;
                     g_hBlockMap = h;
                     InterlockedExchange(&g_hasConfigGen, hasGen);
+                    InterlockedExchange(&g_hasLiveCfg, hasLive);
                     InterlockedExchange(&g_blockRetryMs, 500);
                     InterlockedExchangePointer((PVOID*)&g_pBlockFlag, view);
                 } else {
@@ -240,6 +254,73 @@ static wchar_t  g_cachedDataDir[MAX_PATH] = {};
 static wchar_t  g_cachedProfilesDir[MAX_PATH] = {};
 static uint32_t g_cachedDirHash = 0;
 
+static float DecodeLiveFloat(LONG bits, float hi) {
+    float v = 0.0f;
+    memcpy(&v, &bits, sizeof(v));
+    if (isnan(v) || isinf(v)) return 0.0f;
+    return ClampF(v, 0.0f, hi);
+}
+
+static bool ReadLivePreviewConfig(AntiDeadzoneConfig* outCfg, float scale) {
+    volatile LONG* p = *(volatile LONG* const*)&g_pBlockFlag;
+    uint32_t myHash = g_cachedDirHash;
+    if (!p || g_hasLiveCfg == 0 || myHash == 0 || (uint32_t)p[3] != myHash) return false;
+
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        LONG seq1 = p[2];
+        if (seq1 == 0) return false;
+        if ((seq1 & 1) != 0) {
+            _mm_pause();
+            continue;
+        }
+        _ReadBarrier();
+        if ((uint32_t)p[3] != myHash) return false;
+        LONG en    = p[4];
+        LONG shape = p[5];
+        LONG bLAd  = p[6];
+        LONG bLBuf = p[7];
+        LONG bRAd  = p[8];
+        LONG bRBuf = p[9];
+        _ReadBarrier();
+        if (p[2] == seq1) {
+            float lAd  = DecodeLiveFloat(bLAd, 100.0f);
+            float lBuf = DecodeLiveFloat(bLBuf, 50.0f);
+            float rAd  = DecodeLiveFloat(bRAd, 100.0f);
+            float rBuf = DecodeLiveFloat(bRBuf, 50.0f);
+            outCfg->enabled     = en ? 1 : 0;
+            outCfg->shape       = (shape == SHAPE_CROSS || shape == SHAPE_SQUARE) ? (int)shape : SHAPE_CIRCLE;
+            outCfg->leftAntiDz  = (lAd  / 100.0f) * scale;
+            outCfg->leftBuffer  = (lBuf / 100.0f) * scale;
+            outCfg->rightAntiDz = (rAd  / 100.0f) * scale;
+            outCfg->rightBuffer = (rBuf / 100.0f) * scale;
+            return true;
+        }
+    }
+    return false;
+}
+
+static AntiDeadzoneConfig ReadIniConfigSnapshot() {
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        LONG s1 = ReadAtomic32(&g_cfgSeq);
+        if ((s1 & 1) == 0) {
+            _ReadBarrier();
+            AntiDeadzoneConfig cfg = g_cfg;
+            _ReadBarrier();
+            if (ReadAtomic32(&g_cfgSeq) == s1) return cfg;
+        }
+    }
+    AcquireSRWLockShared(&g_cfgLock);
+    AntiDeadzoneConfig cfg = g_cfg;
+    ReleaseSRWLockShared(&g_cfgLock);
+    return cfg;
+}
+
+static AntiDeadzoneConfig GetEffectiveConfig() {
+    AntiDeadzoneConfig cfg = ReadIniConfigSnapshot();
+    ReadLivePreviewConfig(&cfg, 32767.0f);
+    return cfg;
+}
+
 static void ReloadConfigIfNeeded(bool force) {
     LONG curGen = GetSharedConfigGen();
     LONG lastGen = g_lastConfigGen;
@@ -251,7 +332,7 @@ static void ReloadConfigIfNeeded(bool force) {
             if (!genChanged) return;
         } else {
             LONGLONG now = (LONGLONG)GetTickCount64();
-            if ((now - InterlockedCompareExchange64(&g_lastStatTick, 0, 0)) < 500) return;
+            if ((now - ReadAtomic64(&g_lastStatTick)) < 500) return;
         }
     }
 
@@ -294,6 +375,7 @@ static void ReloadConfigIfNeeded(bool force) {
     }
     if (!exists) {
         if (g_iniLoadedOnce == 0 || g_lastFileSize != 0xFFFFFFFE) {
+            InterlockedIncrement(&g_cfgSeq);
             g_cfg.enabled = 0;
             g_cfg.shape = SHAPE_CIRCLE;
             g_cfg.leftAntiDz = 0.0f;
@@ -301,6 +383,7 @@ static void ReloadConfigIfNeeded(bool force) {
             g_cfg.rightAntiDz = 0.0f;
             g_cfg.rightBuffer = 0.0f;
             g_cfg.logEnabled = 0;
+            InterlockedIncrement(&g_cfgSeq);
             g_lastFileSize = 0xFFFFFFFE;
         }
         if (curGen >= 0) InterlockedExchange(&g_lastConfigGen, curGen);
@@ -332,6 +415,7 @@ static void ReloadConfigIfNeeded(bool force) {
         float rAd  = ReadIniPercent(L"RightAntiDeadzone", L"0.0");
         float rBuf = ReadIniPercent(L"RightBuffer", L"0.0");
 
+        InterlockedIncrement(&g_cfgSeq);
         g_cfg.enabled     = enabled ? 1 : 0;
         g_cfg.shape       = shape;
         g_cfg.leftAntiDz  = (lAd  / 100.0f) * 32767.0f;
@@ -339,6 +423,7 @@ static void ReloadConfigIfNeeded(bool force) {
         g_cfg.rightAntiDz = (rAd  / 100.0f) * 32767.0f;
         g_cfg.rightBuffer = (rBuf / 100.0f) * 32767.0f;
         g_cfg.logEnabled  = logEn ? 1 : 0;
+        InterlockedIncrement(&g_cfgSeq);
 
         if (g_cfg.logEnabled) {
             wchar_t msg[256];
@@ -680,9 +765,7 @@ static void TransformGamepad(ADZ_XINPUT_GAMEPAD* gp) {
 
     ReloadConfigIfNeeded(false);
 
-    AcquireSRWLockShared(&g_cfgLock);
-    AntiDeadzoneConfig cfg = g_cfg;
-    ReleaseSRWLockShared(&g_cfgLock);
+    AntiDeadzoneConfig cfg = GetEffectiveConfig();
 
     if (!cfg.enabled) return;
 

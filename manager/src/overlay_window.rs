@@ -83,6 +83,7 @@ pub struct OverlayState {
     drag_start: POINT,
     editing_val_idx: i32, // -1 none, 0..3 inline edit box
     hdr: Option<crate::hdr_overlay::HdrPresenter>,
+    cached_canvas: Option<Canvas>,
     reset_backup: Option<AntiDeadzoneSettings>,
 }
 
@@ -152,6 +153,7 @@ impl OverlayState {
             drag_start: POINT { x: 0, y: 0 },
             editing_val_idx: -1,
             hdr: None,
+            cached_canvas: None,
             reset_backup: None,
         }
     }
@@ -473,9 +475,10 @@ impl OverlayState {
             if screen_dc.is_null() {
                 return;
             }
-            if let Some(c) = Canvas::new(screen_dc, self.width, self.height) {
+            let mut canvas_slot = self.cached_canvas.take();
+            if let Some(c) = Canvas::ensure_cached(&mut canvas_slot, screen_dc, self.width, self.height) {
                 // Step A: render + stage into hidden GPU backbuffer while old frontbuffer stays intact.
-                self.draw_contents(&c, bindings);
+                self.draw_contents(c, bindings);
                 let had_hdr = self.hdr.is_some();
                 let staged_hdr = if let Some(h) = self.hdr.as_mut() {
                     h.stage_bgra(c.bits, self.width, self.height)
@@ -536,6 +539,7 @@ impl OverlayState {
                     }
                 }
             }
+            self.cached_canvas = canvas_slot;
             ReleaseDC(std::ptr::null_mut(), screen_dc);
             ValidateRect(self.hwnd, std::ptr::null());
         }
@@ -1038,6 +1042,7 @@ impl OverlayState {
                     );
                 }
                 self.release_hdr();
+                self.release_canvas();
             }
         }
     }
@@ -1714,10 +1719,12 @@ impl OverlayState {
             self.pending_resize = false;
             self.apply_pos(self.target_x, self.target_y);
         }
-        let Some(c) = Canvas::new(target_dc, self.width, self.height) else {
+        let mut canvas_slot = self.cached_canvas.take();
+        let Some(c) = Canvas::ensure_cached(&mut canvas_slot, target_dc, self.width, self.height) else {
+            self.cached_canvas = canvas_slot;
             return;
         };
-        self.draw_contents(&c, bindings);
+        self.draw_contents(c, bindings);
 
         let mut hdr_ok = false;
         if let Some(h) = self.hdr.as_mut() {
@@ -1743,6 +1750,7 @@ impl OverlayState {
                 BitBlt(target_dc, 0, 0, self.width, self.height, c.mem_dc, 0, 0, SRCCOPY);
             }
         }
+        self.cached_canvas = canvas_slot;
     }
 
     fn set_slider_from_x(&mut self, idx: usize, x: i32) -> OverlayAction {
@@ -2140,6 +2148,10 @@ impl OverlayState {
         }
     }
 
+    pub fn release_canvas(&mut self) {
+        self.cached_canvas = None;
+    }
+
     pub fn invalidate(&self) {
         if !self.hwnd.is_null() {
             unsafe {
@@ -2151,6 +2163,7 @@ impl OverlayState {
 
 impl Drop for OverlayState {
     fn drop(&mut self) {
+        self.cached_canvas = None;
         unsafe {
             if !self.edit_font.is_null() {
                 DeleteObject(self.edit_font);

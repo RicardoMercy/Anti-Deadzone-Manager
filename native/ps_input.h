@@ -242,6 +242,7 @@ struct PsPendingRead {
 static SRWLOCK          g_psLock           = SRWLOCK_INIT;
 static PsRawDevCache    g_psRawCache[32]   = {};
 static unsigned         g_psRawCursor      = 0;
+static volatile LONG    g_psRawHighWater   = 0;
 static PsHidHandleCache g_psHidCache[128]  = {};
 static unsigned         g_psHidCursor      = 0;
 static unsigned         g_psHidHighWater   = 0;
@@ -277,9 +278,7 @@ static bool PsProcessReport(PsKind kind, uint8_t* report, DWORD len) {
     if (kind == PsKind::None || !report || len < 10) return false;
     LONG blockMask = GetOverlayBlockMask();
     ReloadConfigIfNeeded(false);
-    AcquireSRWLockShared(&g_cfgLock);
-    AntiDeadzoneConfig cfg = g_cfg;
-    ReleaseSRWLockShared(&g_cfgLock);
+    AntiDeadzoneConfig cfg = GetEffectiveConfig();
 
     bool ok = TransformPlayStationReport(kind, report, len, cfg, blockMask);
     if (ok && InterlockedCompareExchange(&g_psLoggedHit, 1, 0) == 0 && cfg.logEnabled) {
@@ -295,15 +294,19 @@ static bool PsProcessReport(PsKind kind, uint8_t* report, DWORD len) {
 
 static PsKind PsLookupRawDevice(HANDLE hDevice) {
     if (!hDevice) return PsKind::None;
-    AcquireSRWLockShared(&g_psLock);
-    for (unsigned i = 0; i < _countof(g_psRawCache); ++i) {
-        if (g_psRawCache[i].valid && g_psRawCache[i].dev == hDevice) {
-            PsKind k = g_psRawCache[i].kind;
-            ReleaseSRWLockShared(&g_psLock);
-            return k;
+    LONG rawHw = ReadAtomic32(&g_psRawHighWater);
+    if (rawHw > 0) {
+        AcquireSRWLockShared(&g_psLock);
+        unsigned hw = (unsigned)ReadAtomic32(&g_psRawHighWater);
+        for (unsigned i = 0; i < hw; ++i) {
+            if (g_psRawCache[i].valid && g_psRawCache[i].dev == hDevice) {
+                PsKind k = g_psRawCache[i].kind;
+                ReleaseSRWLockShared(&g_psLock);
+                return k;
+            }
         }
+        ReleaseSRWLockShared(&g_psLock);
     }
-    ReleaseSRWLockShared(&g_psLock);
 
     RID_DEVICE_INFO info = {};
     info.cbSize = sizeof(info);
@@ -316,7 +319,8 @@ static PsKind PsLookupRawDevice(HANDLE hDevice) {
 
     AcquireSRWLockExclusive(&g_psLock);
     bool updated = false;
-    for (unsigned i = 0; i < _countof(g_psRawCache); ++i) {
+    unsigned hw = (unsigned)ReadAtomic32(&g_psRawHighWater);
+    for (unsigned i = 0; i < hw; ++i) {
         if (g_psRawCache[i].valid && g_psRawCache[i].dev == hDevice) {
             g_psRawCache[i].kind = kind;
             updated = true;
@@ -328,6 +332,9 @@ static PsKind PsLookupRawDevice(HANDLE hDevice) {
         g_psRawCache[slot].dev   = hDevice;
         g_psRawCache[slot].kind  = kind;
         g_psRawCache[slot].valid = true;
+        if ((LONG)(slot + 1) > g_psRawHighWater) {
+            g_psRawHighWater = (LONG)(slot + 1);
+        }
     }
     ReleaseSRWLockExclusive(&g_psLock);
     return kind;
@@ -335,16 +342,18 @@ static PsKind PsLookupRawDevice(HANDLE hDevice) {
 
 static PsKind PsLookupHidHandle(HANDLE hFile) {
     if (!hFile || hFile == INVALID_HANDLE_VALUE) return PsKind::None;
-    AcquireSRWLockShared(&g_psLock);
-    unsigned hw = g_psHidHighWater;
-    for (unsigned i = 0; i < hw; ++i) {
-        if (g_psHidCache[i].valid && g_psHidCache[i].file == hFile) {
-            PsKind k = g_psHidCache[i].kind;
-            ReleaseSRWLockShared(&g_psLock);
-            return k;
+    if (ReadAtomic32(&g_psHidValidCount) > 0) {
+        AcquireSRWLockShared(&g_psLock);
+        unsigned hw = g_psHidHighWater;
+        for (unsigned i = 0; i < hw; ++i) {
+            if (g_psHidCache[i].valid && g_psHidCache[i].file == hFile) {
+                PsKind k = g_psHidCache[i].kind;
+                ReleaseSRWLockShared(&g_psLock);
+                return k;
+            }
         }
+        ReleaseSRWLockShared(&g_psLock);
     }
-    ReleaseSRWLockShared(&g_psLock);
 
     // Skip disk files and pipes before issuing any HID IOCTL or polluting the cache.
     DWORD ft = GetFileType(hFile);
@@ -392,12 +401,12 @@ static PsKind PsLookupHidHandle(HANDLE hFile) {
 
 static void PsEvictHidHandle(HANDLE hFile) {
     if (!hFile || hFile == INVALID_HANDLE_VALUE) return;
-    if (InterlockedCompareExchange(&g_psHidValidCount, 0, 0) == 0 &&
-        InterlockedCompareExchange(&g_psPendingCount, 0, 0) == 0) {
+    if (ReadAtomic32(&g_psHidValidCount) == 0 &&
+        ReadAtomic32(&g_psPendingCount) == 0) {
         return;
     }
     // Lock-free 64-bit bloom filter fast path (~97% of non-HID CloseHandle calls exit in 2 ops).
-    if (((uint64_t)InterlockedCompareExchange64(&g_psHandleBloom, 0, 0) & PsHandleBit(hFile)) == 0) {
+    if (((uint64_t)ReadAtomic64(&g_psHandleBloom) & PsHandleBit(hFile)) == 0) {
         return;
     }
     // Shared check before taking exclusive lock.
@@ -410,7 +419,7 @@ static void PsEvictHidHandle(HANDLE hFile) {
             break;
         }
     }
-    if (!found && InterlockedCompareExchange(&g_psPendingCount, 0, 0) > 0) {
+    if (!found && ReadAtomic32(&g_psPendingCount) > 0) {
         for (unsigned i = 0; i < _countof(g_psPending); ++i) {
             if (g_psPending[i].active && g_psPending[i].file == hFile) {
                 found = true;
@@ -476,7 +485,7 @@ static void PsRegisterPending(HANDLE hFile, LPOVERLAPPED ov, uint8_t* buf, PsKin
 }
 
 static bool PsConsumePending(HANDLE hFile, LPOVERLAPPED ov, uint8_t** outBuf, PsKind* outKind) {
-    if (InterlockedCompareExchange(&g_psPendingCount, 0, 0) == 0) return false;
+    if (ReadAtomic32(&g_psPendingCount) == 0) return false;
     bool hit = false;
     AcquireSRWLockExclusive(&g_psLock);
     for (unsigned i = 0; i < _countof(g_psPending); ++i) {
@@ -532,22 +541,24 @@ static UINT WINAPI Hook_GetRawInputData(HRAWINPUT hRawInput, UINT uiCommand, LPV
     return res;
 }
 
+#if !defined(_WIN64)
 static INIT_ONCE g_psRawAlignInit = INIT_ONCE_STATIC_INIT;
 static size_t    g_psRawAlign     = sizeof(void*);
 
 static BOOL CALLBACK InitPsRawAlign(PINIT_ONCE, PVOID, PVOID*) {
-#if defined(_WIN64)
-    g_psRawAlign = 8;
-#else
     BOOL wow64 = FALSE;
     g_psRawAlign = (IsWow64Process(GetCurrentProcess(), &wow64) && wow64) ? 8 : 4;
-#endif
     return TRUE;
 }
+#endif
 
 static inline size_t PsRawInputBufferAlign() {
+#if defined(_WIN64)
+    return 8;
+#else
     InitOnceExecuteOnce(&g_psRawAlignInit, InitPsRawAlign, NULL, NULL);
     return g_psRawAlign;
+#endif
 }
 
 static UINT WINAPI Hook_GetRawInputBuffer(PRAWINPUT pData, PUINT pcbSize, UINT cbSizeHeader) {
@@ -560,6 +571,7 @@ static UINT WINAPI Hook_GetRawInputBuffer(PRAWINPUT pData, PUINT pcbSize, UINT c
     uint8_t* start = (uint8_t*)pData;
     uint8_t* limit = start + *pcbSize;
     PRAWINPUT cur = pData;
+    const size_t align = PsRawInputBufferAlign();
     for (UINT i = 0; i < res; ++i) {
         uint8_t* ptr = (uint8_t*)cur;
         if (ptr < start || ptr + sizeof(RAWINPUTHEADER) > limit) break;
@@ -569,7 +581,6 @@ static UINT WINAPI Hook_GetRawInputBuffer(PRAWINPUT pData, PUINT pcbSize, UINT c
         }
         PsTransformRawInputBlock(cur, blockSize);
         if (cur->header.dwSize < sizeof(RAWINPUTHEADER)) break;
-        const size_t align = PsRawInputBufferAlign();
         const size_t adv = ((size_t)cur->header.dwSize + align - 1) & ~(align - 1);
         if (adv < sizeof(RAWINPUTHEADER) || (size_t)(limit - ptr) <= adv) break;
         cur = (PRAWINPUT)(ptr + adv);

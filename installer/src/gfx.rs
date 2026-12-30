@@ -51,6 +51,12 @@ pub mod theme {
     pub const TEXT_MUTE: Rgb = Rgb::rgb(112, 118, 130);
     pub const REMOVE_TEXT: Rgb = Rgb::rgb(228, 152, 156);
     pub const REMOVE_HOVER: Rgb = Rgb::rgb(84, 34, 40);
+    pub const PRIMARY_BTN_BG: Rgb = Rgb::rgb(42, 47, 58);
+    pub const PRIMARY_BTN_BORDER: Rgb = Rgb::rgb(80, 87, 104);
+    pub const PRIMARY_BTN_FG: Rgb = Rgb::rgb(250, 251, 254);
+    pub const PRIMARY_BTN_HOVER_BG: Rgb = Rgb::rgb(54, 60, 74);
+    pub const PRIMARY_BTN_HOVER_BORDER: Rgb = Rgb::rgb(106, 114, 136);
+    pub const PRIMARY_BTN_HOVER_FG: Rgb = Rgb::rgb(255, 255, 255);
     pub const TOGGLE_OFF_TRACK: Rgb = Rgb::rgb(62, 66, 76);
     pub const TOGGLE_OFF_TRACK_HOVER: Rgb = Rgb::rgb(82, 87, 100);
     pub const TOGGLE_OFF_KNOB: Rgb = Rgb::rgb(208, 212, 222);

@@ -553,12 +553,33 @@ const BUNDLE_REL_PATHS_V2: [&str; 9] = [
     r"dlls\AntiDeadzone.XInput910.x86.dll",
 ];
 
-pub struct StagedUpdate {
-    pub version: String,
-    pub files: Vec<(&'static str, Vec<u8>)>,
+pub struct UnpackedBundle {
+    pub raw: Vec<u8>,
+    pub entries: Vec<(&'static str, usize, usize)>,
 }
 
-pub fn unpack_adzu_bundle(bundle: &[u8]) -> Result<Vec<(&'static str, Vec<u8>)>, String> {
+impl UnpackedBundle {
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&'static str, &[u8])> {
+        self.entries
+            .iter()
+            .map(move |&(rel, off, len)| (rel, &self.raw[off..off + len]))
+    }
+}
+
+pub struct StagedUpdate {
+    pub version: String,
+    pub bundle: UnpackedBundle,
+}
+
+pub fn unpack_adzu_bundle(bundle: &[u8]) -> Result<UnpackedBundle, String> {
     if bundle.len() <= UPDATE_HEADER_LEN_V1 || &bundle[0..4] != UPDATE_MAGIC {
         return Err("Invalid update bundle header.".to_string());
     }
@@ -608,16 +629,16 @@ pub fn unpack_adzu_bundle(bundle: &[u8]) -> Result<Vec<(&'static str, Vec<u8>)>,
         out
     };
     let mut off = 0usize;
-    let mut parts: Vec<(&'static str, Vec<u8>)> = Vec::with_capacity(rel_paths.len());
+    let mut entries: Vec<(&'static str, usize, usize)> = Vec::with_capacity(rel_paths.len());
     for (rel, len) in rel_paths.iter().copied().zip(lens) {
         let slice = &raw[off..off + len];
         if slice.len() < 2 || &slice[0..2] != b"MZ" {
             return Err("Update binary failed PE validation.".to_string());
         }
-        parts.push((rel, slice.to_vec()));
+        entries.push((rel, off, len));
         off += len;
     }
-    Ok(parts)
+    Ok(UnpackedBundle { raw, entries })
 }
 
 /// Atomically swaps all 4 proxy DLLs and the Manager executable inside `install_dir`,
@@ -631,7 +652,7 @@ pub fn apply_update(install_dir: &Path, staged: &StagedUpdate) -> Result<PathBuf
 
     fs::create_dir_all(stage.join("dlls"))
         .map_err(|e| format!("Could not create update stage: {e}"))?;
-    for (rel, bytes) in &staged.files {
+    for (rel, bytes) in staged.bundle.iter() {
         let dst = stage.join(rel);
         if let Some(p) = dst.parent() {
             let _ = fs::create_dir_all(p);
@@ -649,11 +670,11 @@ pub fn apply_update(install_dir: &Path, staged: &StagedUpdate) -> Result<PathBuf
         })?;
 
     // Swap DLLs first and the running Manager EXE last for clean rollback.
-    let mut order: Vec<usize> = (1..staged.files.len()).collect();
-    if !staged.files.is_empty() {
+    let mut order: Vec<usize> = (1..staged.bundle.len()).collect();
+    if !staged.bundle.is_empty() {
         order.push(0);
     }
-    let mut moved: Vec<(PathBuf, Option<PathBuf>)> = Vec::with_capacity(staged.files.len());
+    let mut moved: Vec<(PathBuf, Option<PathBuf>)> = Vec::with_capacity(staged.bundle.len());
     let rollback = |moved: &[(PathBuf, Option<PathBuf>)]| {
         for (dst, old) in moved.iter().rev() {
             let _ = fs::remove_file(dst);
@@ -664,7 +685,7 @@ pub fn apply_update(install_dir: &Path, staged: &StagedUpdate) -> Result<PathBuf
     };
 
     for idx in order {
-        let rel = staged.files[idx].0;
+        let rel = staged.bundle.entries[idx].0;
         let src = stage.join(rel);
         let dst = install_dir.join(rel);
         if let Some(parent) = dst.parent() {
@@ -894,10 +915,11 @@ impl UpdateTask {
                 if cancel.load(Ordering::Acquire) {
                     return Err("Update cancelled.".to_string());
                 }
-                let files = unpack_adzu_bundle(&buf)?;
+                let unpacked = unpack_adzu_bundle(&buf)?;
+                drop(buf);
                 Ok(StagedUpdate {
                     version: rel.version,
-                    files,
+                    bundle: unpacked,
                 })
             })();
             let ev = match result {
@@ -1057,8 +1079,8 @@ mod tests {
         let unpacked_v1 = unpack_adzu_bundle(&bundle_v1).unwrap();
         assert_eq!(unpacked_v1.len(), 5);
         for ((rel, data), expected) in unpacked_v1.iter().zip(parts_v1.iter()) {
-            assert_eq!(data, expected);
-            assert!(BUNDLE_REL_PATHS_V1.contains(rel));
+            assert_eq!(data, expected.as_slice());
+            assert!(BUNDLE_REL_PATHS_V1.contains(&rel));
         }
 
         let parts_v2 = [
@@ -1075,7 +1097,7 @@ mod tests {
         let unpacked = unpack_adzu_bundle(&bundle).unwrap();
         assert_eq!(unpacked.len(), 9);
         for ((_, data), expected) in unpacked.iter().zip(parts_v2.iter()) {
-            assert_eq!(data, expected);
+            assert_eq!(data, expected.as_slice());
         }
 
         // Apply into a temp install dir with existing old files, verify swap + cleanup_old
@@ -1087,7 +1109,7 @@ mod tests {
         }
         let staged = StagedUpdate {
             version: "1.1.0".to_string(),
-            files: unpacked,
+            bundle: unpacked,
         };
         let launched = apply_update(&dir, &staged).unwrap();
         assert_eq!(launched, dir.join("Anti-Deadzone Manager.exe"));

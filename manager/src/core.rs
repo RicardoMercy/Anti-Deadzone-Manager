@@ -247,10 +247,67 @@ pub fn bump_global_config_gen() {
     }
 }
 
+unsafe fn write_live_preview_at(base: *mut i32, dir_hash: u32, s: &AntiDeadzoneSettings) {
+    let seq_atom = AtomicI32::from_ptr(base.add(2));
+    let prev = seq_atom.load(Ordering::Relaxed);
+    let odd = prev.wrapping_add(1) | 1;
+    let mut even = odd.wrapping_add(1);
+    if even == 0 {
+        even = 2;
+    }
+    seq_atom.store(odd, Ordering::Release);
+    std::sync::atomic::fence(Ordering::SeqCst);
+
+    let shape_id = match normalize_shape(&s.shape).as_str() {
+        "cross" => 0i32,
+        "square" => 2i32,
+        _ => 1i32,
+    };
+    let l_dz = sanitize_val(s.left_anti_dz, 100.0) as f32;
+    let l_buf = if l_dz < 0.05 {
+        0.0f32
+    } else {
+        sanitize_val(s.left_buffer, 50.0) as f32
+    };
+    let r_dz = sanitize_val(s.right_anti_dz, 100.0) as f32;
+    let r_buf = if r_dz < 0.05 {
+        0.0f32
+    } else {
+        sanitize_val(s.right_buffer, 50.0) as f32
+    };
+
+    std::ptr::write_volatile(base.add(3), dir_hash as i32);
+    std::ptr::write_volatile(base.add(4), if s.enabled { 1 } else { 0 });
+    std::ptr::write_volatile(base.add(5), shape_id);
+    std::ptr::write_volatile(base.add(6), l_dz.to_bits() as i32);
+    std::ptr::write_volatile(base.add(7), l_buf.to_bits() as i32);
+    std::ptr::write_volatile(base.add(8), r_dz.to_bits() as i32);
+    std::ptr::write_volatile(base.add(9), r_buf.to_bits() as i32);
+    seq_atom.store(even, Ordering::Release);
+}
+
+unsafe fn clear_live_preview_at(base: *mut i32) {
+    if std::ptr::read_volatile(base.add(3)) == 0 {
+        return;
+    }
+    let seq_atom = AtomicI32::from_ptr(base.add(2));
+    let prev = seq_atom.load(Ordering::Relaxed);
+    let odd = prev.wrapping_add(1) | 1;
+    let mut even = odd.wrapping_add(1);
+    if even == 0 {
+        even = 2;
+    }
+    seq_atom.store(odd, Ordering::Release);
+    std::sync::atomic::fence(Ordering::SeqCst);
+    std::ptr::write_volatile(base.add(3), 0);
+    seq_atom.store(even, Ordering::Release);
+}
+
 pub struct InputBlockFlag {
     handle: isize,
     view: *mut i32,
     has_config_gen: bool,
+    has_live: bool,
 }
 
 unsafe impl Send for InputBlockFlag {}
@@ -286,7 +343,7 @@ impl InputBlockFlag {
                 sa_ptr,
                 PAGE_READWRITE,
                 0,
-                8,
+                64,
                 name.as_ptr(),
             );
             if !sd.is_null() {
@@ -297,9 +354,10 @@ impl InputBlockFlag {
                     handle: 0,
                     view: std::ptr::null_mut(),
                     has_config_gen: false,
+                    has_live: false,
                 };
             }
-            // Map entire section (0) so hot-upgrading while a game holds an older 4-byte mapping never fails.
+            // Map entire section (0) so hot-upgrading while a game holds an older 4/8-byte mapping never fails.
             let addr = MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, 0);
             if addr.Value.is_null() {
                 CloseHandle(h);
@@ -307,6 +365,7 @@ impl InputBlockFlag {
                     handle: 0,
                     view: std::ptr::null_mut(),
                     has_config_gen: false,
+                    has_live: false,
                 };
             }
             let mut mbi: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
@@ -316,8 +375,12 @@ impl InputBlockFlag {
                 std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
             ) != 0
                 && mbi.RegionSize >= 8;
+            let has_live = has_gen && mbi.RegionSize >= 40;
             let ptr = addr.Value as *mut i32;
             std::ptr::write_volatile(ptr, 0);
+            if has_live && std::ptr::read_volatile(ptr.add(3)) != 0 {
+                clear_live_preview_at(ptr);
+            }
             if has_gen {
                 // Bump monotonically instead of resetting to 0 so running games never miss a reload across restarts.
                 let gen_ptr = ptr.add(1);
@@ -328,6 +391,7 @@ impl InputBlockFlag {
                 handle: h as isize,
                 view: ptr,
                 has_config_gen: has_gen,
+                has_live,
             }
         }
     }
@@ -351,10 +415,30 @@ impl InputBlockFlag {
             }
         }
     }
+
+    pub fn set_live_preview(&self, game_dir: &str, s: &AntiDeadzoneSettings) {
+        if !self.view.is_null() && self.has_live {
+            let h = fnv1a_32_lower_dir(game_dir);
+            if h != 0 {
+                unsafe {
+                    write_live_preview_at(self.view, h, s);
+                }
+            }
+        }
+    }
+
+    pub fn clear_live_preview(&self) {
+        if !self.view.is_null() && self.has_live {
+            unsafe {
+                clear_live_preview_at(self.view);
+            }
+        }
+    }
 }
 
 impl Drop for InputBlockFlag {
     fn drop(&mut self) {
+        self.clear_live_preview();
         self.set_blocked(false);
         unsafe {
             if !self.view.is_null() {
@@ -3313,6 +3397,7 @@ pub fn auto_install_missing(
 /// Returns `(installed, upgraded, pending)`.
 /// Only counts transient file-lock failures as `pending` (never missing/uninstalled folders),
 /// reuses caller-loaded `awacy`/`bl`/`vac_map`/`hidden`/`exists_flags` & `ac_cache` and loads `wgi_cache.json` once.
+#[cfg(test)]
 pub fn auto_install_missing_with(
     games: &[GameEntry],
     ac_cache: &mut HashMap<String, bool>,
@@ -3322,6 +3407,20 @@ pub fn auto_install_missing_with(
     hidden: &HashSet<String>,
     exists_flags: &[bool],
 ) -> (usize, usize, usize) {
+    let (inst, upg, pend, _) =
+        auto_install_missing_with_status(games, ac_cache, awacy, bl, vac_map, hidden, exists_flags);
+    (inst, upg, pend)
+}
+
+pub fn auto_install_missing_with_status(
+    games: &[GameEntry],
+    ac_cache: &mut HashMap<String, bool>,
+    awacy: &crate::anticheat::AwacyCache,
+    bl: &(HashSet<String>, Vec<String>),
+    vac_map: &HashMap<u32, bool>,
+    hidden: &HashSet<String>,
+    exists_flags: &[bool],
+) -> (usize, usize, usize, Vec<bool>) {
     let excluded = load_excluded();
     let (bl_names, bl_prefixes) = bl;
     let mut wgi_cache = load_wgi_cache();
@@ -3329,6 +3428,7 @@ pub fn auto_install_missing_with(
     let mut installed = 0usize;
     let mut upgraded = 0usize;
     let mut pending = 0usize;
+    let mut installed_out = vec![false; games.len()];
 
     let src64 = find_bundled_dll(false);
     let src86 = find_bundled_dll(true);
@@ -3372,24 +3472,41 @@ pub fn auto_install_missing_with(
 
         let existing = find_installed_dlls(&path);
         if !existing.is_empty() {
+            installed_out[i] = true;
             let want_32 = detect_is_32bit(g);
-            // Upgrade already-installed proxy DLLs on BOTH RHI and manual games.
+            // Upgrade already-installed proxy DLLs on BOTH RHI and manual games without
+            // calling uncached uses_wgi(g) (WGI & DInput8 upgrades run with cached checks below).
             if g.runtime_exe.is_some() {
-                let targets = detect_target_dll_names(g);
-                for name in targets {
-                    if !DLL_NAMES.contains(&name.as_str()) || dir.join(&name).exists() {
-                        continue;
+                let has_di8 = existing.iter().any(|x| {
+                    x.eq_ignore_ascii_case(DINPUT8_DLL_NAME)
+                        || x.eq_ignore_ascii_case("dinput8_orig.dll")
+                });
+                let all_xinput_present = DLL_NAMES.iter().all(|name| {
+                    dir.join(name).exists()
+                        || xinput_orig_alias(name).is_some_and(|a| dir.join(a).exists())
+                });
+                if !has_di8 && !all_xinput_present {
+                    let mut targets = detect_direct_xinput_dll_names(g);
+                    if targets.is_empty() && !uses_dinput8(g) {
+                        for name in DLL_NAMES {
+                            targets.push((*name).to_string());
+                        }
                     }
-                    if xinput_orig_alias(&name).is_some_and(|a| dir.join(a).exists()) {
-                        continue;
-                    }
-                    let Some(src) = find_bundled_dll_for(&name, want_32) else { continue };
-                    let tmp = dir.join(format!("{name}.adz-tmp"));
-                    if fs::copy(src, &tmp).is_ok() && fs::rename(&tmp, dir.join(&name)).is_ok() {
-                        installed += 1;
-                    } else {
-                        let _ = fs::remove_file(tmp);
-                        pending += 1;
+                    for name in targets {
+                        if !DLL_NAMES.contains(&name.as_str()) || dir.join(&name).exists() {
+                            continue;
+                        }
+                        if xinput_orig_alias(&name).is_some_and(|a| dir.join(a).exists()) {
+                            continue;
+                        }
+                        let Some(src) = find_bundled_dll_for(&name, want_32) else { continue };
+                        let tmp = dir.join(format!("{name}.adz-tmp"));
+                        if fs::copy(src, &tmp).is_ok() && fs::rename(&tmp, dir.join(&name)).is_ok() {
+                            installed += 1;
+                        } else {
+                            let _ = fs::remove_file(tmp);
+                            pending += 1;
+                        }
                     }
                 }
             }
@@ -3622,6 +3739,7 @@ pub fn auto_install_missing_with(
         let cfg = g.settings();
         if install_auto(g, &cfg).is_ok() {
             installed += 1;
+            installed_out[i] = true;
         } else {
             pending += 1;
         }
@@ -3630,7 +3748,7 @@ pub fn auto_install_missing_with(
     if wgi_dirty || wgi_cache.keys().any(|k| !Path::new(k).is_file()) {
         save_wgi_cache(&mut wgi_cache);
     }
-    (installed, upgraded, pending)
+    (installed, upgraded, pending, installed_out)
 }
 
 pub fn normalize_shape(s: &str) -> String {
@@ -5170,6 +5288,93 @@ pub mod tracking {
         atomic_write(&target, b"world").unwrap();
         assert_eq!(fs::read(&target).unwrap(), b"world");
         let _ = fs::remove_file(&target);
+    }
+
+    #[test]
+    fn live_preview_seqlock_offsets_shapes_wrap_and_clear() {
+        let mut buf = [0i32; 10];
+        let hash = fnv1a_32_lower_dir(r"C:\Games\TestGame\");
+        assert_ne!(hash, 0);
+
+        let s_cross = AntiDeadzoneSettings {
+            enabled: true,
+            shape: "cross".into(),
+            left_anti_dz: 12.5,
+            left_buffer: 3.5,
+            right_anti_dz: 22.0,
+            right_buffer: 4.5,
+        };
+        unsafe {
+            write_live_preview_at(buf.as_mut_ptr(), hash, &s_cross);
+        }
+        assert_eq!(buf[2], 2);
+        assert_eq!(buf[3] as u32, hash);
+        assert_eq!(buf[4], 1);
+        assert_eq!(buf[5], 0); // cross
+        assert_eq!(f32::from_bits(buf[6] as u32), 12.5);
+        assert_eq!(f32::from_bits(buf[7] as u32), 3.5);
+        assert_eq!(f32::from_bits(buf[8] as u32), 22.0);
+        assert_eq!(f32::from_bits(buf[9] as u32), 4.5);
+
+        // Circle + buffer zeroing when anti-deadzone < 0.05
+        let s_circle = AntiDeadzoneSettings {
+            enabled: false,
+            shape: "circle".into(),
+            left_anti_dz: 0.0,
+            left_buffer: 12.0,
+            right_anti_dz: 0.04,
+            right_buffer: 9.0,
+        };
+        unsafe {
+            write_live_preview_at(buf.as_mut_ptr(), hash, &s_circle);
+        }
+        assert_eq!(buf[2], 4);
+        assert_eq!(buf[4], 0);
+        assert_eq!(buf[5], 1); // circle
+        assert_eq!(f32::from_bits(buf[6] as u32), 0.0);
+        assert_eq!(f32::from_bits(buf[7] as u32), 0.0);
+        assert!((f32::from_bits(buf[8] as u32) - 0.04).abs() < 1e-6);
+        assert_eq!(f32::from_bits(buf[9] as u32), 0.0);
+
+        // Square + clamping + wrap across i32::MAX (never wraps to 0)
+        buf[2] = i32::MAX;
+        let s_sq = AntiDeadzoneSettings {
+            enabled: true,
+            shape: "square".into(),
+            left_anti_dz: 150.0,
+            left_buffer: 80.0,
+            right_anti_dz: -5.0,
+            right_buffer: f64::NAN,
+        };
+        unsafe {
+            write_live_preview_at(buf.as_mut_ptr(), hash, &s_sq);
+        }
+        assert_ne!(buf[2], 0);
+        assert_eq!(buf[2] & 1, 0);
+        assert_eq!(buf[5], 2); // square
+        assert_eq!(f32::from_bits(buf[6] as u32), 100.0);
+        assert_eq!(f32::from_bits(buf[7] as u32), 50.0);
+        assert_eq!(f32::from_bits(buf[8] as u32), 0.0);
+        assert_eq!(f32::from_bits(buf[9] as u32), 0.0);
+
+        // Wrap from -2 -> -1 (odd) -> 0 -> coerced to 2
+        buf[2] = -2;
+        unsafe {
+            write_live_preview_at(buf.as_mut_ptr(), hash, &s_sq);
+        }
+        assert_eq!(buf[2], 2);
+
+        // Clear sets dir_hash to 0 and advances seq; second clear is an idempotent no-op
+        unsafe {
+            clear_live_preview_at(buf.as_mut_ptr());
+        }
+        assert_eq!(buf[3], 0);
+        assert_eq!(buf[2], 4);
+        unsafe {
+            clear_live_preview_at(buf.as_mut_ptr());
+        }
+        assert_eq!(buf[3], 0);
+        assert_eq!(buf[2], 4);
     }
 
     #[test]

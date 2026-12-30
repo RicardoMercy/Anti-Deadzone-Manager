@@ -12,6 +12,7 @@
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <intrin.h>
 #include <roapi.h>
 #include <winstring.h>
 #include <windows.gaming.input.h>
@@ -49,6 +50,7 @@ static wchar_t g_logPath[MAX_PATH] = {};
 
 static SRWLOCK            g_cfgLock       = SRWLOCK_INIT;
 static AntiDeadzoneConfig g_cfg           = { 1, SHAPE_CIRCLE, 0.0f, 0.0f, 0.0f, 0.0f, 0 };
+static volatile LONG      g_cfgSeq        = 0;
 static volatile LONG64    g_lastStatTick  = 0;
 static FILETIME           g_lastWriteTime = {};
 static DWORD              g_lastFileSize  = 0xFFFFFFFF;
@@ -61,6 +63,7 @@ static SRWLOCK            g_blockLock        = SRWLOCK_INIT;
 static HANDLE             g_hBlockMap        = NULL;
 static volatile LONG*     g_pBlockFlag       = NULL;
 static volatile LONG      g_hasConfigGen     = 0;
+static volatile LONG      g_hasLiveCfg       = 0;
 static volatile LONG64    g_lastBlockTryTick = 0;
 static volatile LONG      g_blockRetryMs     = 500;
 static volatile LONG      g_selfPinned       = 0;
@@ -94,16 +97,25 @@ static void WriteLog(const wchar_t* msg) {
     CloseHandle(h);
 }
 
+static inline LONG ReadAtomic32(volatile LONG* p) { return *p; }
+static inline LONG64 ReadAtomic64(volatile LONG64* p) {
+#if defined(_WIN64)
+    return *p;
+#else
+    return InterlockedCompareExchange64(p, 0, 0);
+#endif
+}
+
 static void EnsureBlockMapping() {
     if (*(volatile LONG* const*)&g_pBlockFlag != NULL) return;
     LONGLONG now = (LONGLONG)GetTickCount64();
-    if (now - InterlockedCompareExchange64(&g_lastBlockTryTick, 0, 0) < InterlockedCompareExchange(&g_blockRetryMs, 0, 0)) return;
+    if (now - ReadAtomic64(&g_lastBlockTryTick) < ReadAtomic32(&g_blockRetryMs)) return;
 
     AcquireSRWLockExclusive(&g_blockLock);
     if (!g_pBlockFlag) {
         now = (LONGLONG)GetTickCount64();
-        LONG retryMs = InterlockedCompareExchange(&g_blockRetryMs, 0, 0);
-        if (now - InterlockedCompareExchange64(&g_lastBlockTryTick, 0, 0) >= retryMs) {
+        LONG retryMs = ReadAtomic32(&g_blockRetryMs);
+        if (now - ReadAtomic64(&g_lastBlockTryTick) >= retryMs) {
             InterlockedExchange64(&g_lastBlockTryTick, now);
             HANDLE h = OpenFileMappingW(FILE_MAP_READ, FALSE, L"Local\\AntiDeadzone_BlockInput");
             if (h) {
@@ -111,8 +123,10 @@ static void EnsureBlockMapping() {
                 if (view) {
                     MEMORY_BASIC_INFORMATION mbi = {};
                     LONG hasGen = (VirtualQuery(view, &mbi, sizeof(mbi)) && mbi.RegionSize >= sizeof(LONG) * 2) ? 1 : 0;
+                    LONG hasLive = (hasGen && mbi.RegionSize >= sizeof(LONG) * 10) ? 1 : 0;
                     g_hBlockMap = h;
                     InterlockedExchange(&g_hasConfigGen, hasGen);
+                    InterlockedExchange(&g_hasLiveCfg, hasLive);
                     InterlockedExchange(&g_blockRetryMs, 500);
                     InterlockedExchangePointer((PVOID*)&g_pBlockFlag, view);
                 } else {
@@ -198,6 +212,73 @@ static wchar_t  g_cachedDataDir[MAX_PATH] = {};
 static wchar_t  g_cachedProfilesDir[MAX_PATH] = {};
 static uint32_t g_cachedDirHash = 0;
 
+static float DecodeLiveFloat(LONG bits, float hi) {
+    float v = 0.0f;
+    memcpy(&v, &bits, sizeof(v));
+    if (isnan(v) || isinf(v)) return 0.0f;
+    return ClampF(v, 0.0f, hi);
+}
+
+static bool ReadLivePreviewConfig(AntiDeadzoneConfig* outCfg, float scale) {
+    volatile LONG* p = *(volatile LONG* const*)&g_pBlockFlag;
+    uint32_t myHash = g_cachedDirHash;
+    if (!p || g_hasLiveCfg == 0 || myHash == 0 || (uint32_t)p[3] != myHash) return false;
+
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        LONG seq1 = p[2];
+        if (seq1 == 0) return false;
+        if ((seq1 & 1) != 0) {
+            _mm_pause();
+            continue;
+        }
+        _ReadBarrier();
+        if ((uint32_t)p[3] != myHash) return false;
+        LONG en    = p[4];
+        LONG shape = p[5];
+        LONG bLAd  = p[6];
+        LONG bLBuf = p[7];
+        LONG bRAd  = p[8];
+        LONG bRBuf = p[9];
+        _ReadBarrier();
+        if (p[2] == seq1) {
+            float lAd  = DecodeLiveFloat(bLAd, 100.0f);
+            float lBuf = DecodeLiveFloat(bLBuf, 50.0f);
+            float rAd  = DecodeLiveFloat(bRAd, 100.0f);
+            float rBuf = DecodeLiveFloat(bRBuf, 50.0f);
+            outCfg->enabled     = en ? 1 : 0;
+            outCfg->shape       = (shape == SHAPE_CROSS || shape == SHAPE_SQUARE) ? (int)shape : SHAPE_CIRCLE;
+            outCfg->leftAntiDz  = (lAd  / 100.0f) * scale;
+            outCfg->leftBuffer  = (lBuf / 100.0f) * scale;
+            outCfg->rightAntiDz = (rAd  / 100.0f) * scale;
+            outCfg->rightBuffer = (rBuf / 100.0f) * scale;
+            return true;
+        }
+    }
+    return false;
+}
+
+static AntiDeadzoneConfig ReadIniConfigSnapshot() {
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        LONG s1 = ReadAtomic32(&g_cfgSeq);
+        if ((s1 & 1) == 0) {
+            _ReadBarrier();
+            AntiDeadzoneConfig cfg = g_cfg;
+            _ReadBarrier();
+            if (ReadAtomic32(&g_cfgSeq) == s1) return cfg;
+        }
+    }
+    AcquireSRWLockShared(&g_cfgLock);
+    AntiDeadzoneConfig cfg = g_cfg;
+    ReleaseSRWLockShared(&g_cfgLock);
+    return cfg;
+}
+
+static AntiDeadzoneConfig GetEffectiveConfig() {
+    AntiDeadzoneConfig cfg = ReadIniConfigSnapshot();
+    ReadLivePreviewConfig(&cfg, 1.0f);
+    return cfg;
+}
+
 static void ReloadConfigIfNeeded(bool force) {
     LONG curGen = GetSharedConfigGen();
     LONG lastGen = g_lastConfigGen;
@@ -208,7 +289,7 @@ static void ReloadConfigIfNeeded(bool force) {
             if (!genChanged) return;
         } else {
             LONGLONG now = (LONGLONG)GetTickCount64();
-            if ((now - InterlockedCompareExchange64(&g_lastStatTick, 0, 0)) < 500) return;
+            if ((now - ReadAtomic64(&g_lastStatTick)) < 500) return;
         }
     }
 
@@ -248,6 +329,7 @@ static void ReloadConfigIfNeeded(bool force) {
     }
     if (!exists) {
         if (g_iniLoadedOnce == 0 || g_lastFileSize != 0xFFFFFFFE) {
+            InterlockedIncrement(&g_cfgSeq);
             g_cfg.enabled     = 0;
             g_cfg.shape       = SHAPE_CIRCLE;
             g_cfg.leftAntiDz  = 0.0f;
@@ -255,6 +337,7 @@ static void ReloadConfigIfNeeded(bool force) {
             g_cfg.rightAntiDz = 0.0f;
             g_cfg.rightBuffer = 0.0f;
             g_cfg.logEnabled  = 0;
+            InterlockedIncrement(&g_cfgSeq);
             g_lastFileSize    = 0xFFFFFFFE;
         }
         if (curGen >= 0) InterlockedExchange(&g_lastConfigGen, curGen);
@@ -286,6 +369,7 @@ static void ReloadConfigIfNeeded(bool force) {
         float rBuf = ReadIniPercent(L"RightBuffer", L"0.0");
 
         int prevLog       = g_cfg.logEnabled;
+        InterlockedIncrement(&g_cfgSeq);
         g_cfg.enabled     = enabled ? 1 : 0;
         g_cfg.shape       = shape;
         g_cfg.leftAntiDz  = lAd  / 100.0f;
@@ -293,6 +377,7 @@ static void ReloadConfigIfNeeded(bool force) {
         g_cfg.rightAntiDz = rAd  / 100.0f;
         g_cfg.rightBuffer = rBuf / 100.0f;
         g_cfg.logEnabled  = logEn ? 1 : 0;
+        InterlockedIncrement(&g_cfgSeq);
 
         if (!prevLog && g_cfg.logEnabled) {
             InterlockedExchange(&g_loggedGpHit, 0);
@@ -386,7 +471,7 @@ static __declspec(thread) int g_inWgiHook = 0;
 static PFN_GamepadGetCurrentReading FindGamepadOrig(IGamepad* This) {
     if (!This) return NULL;
     void** vtbl = *(void***)This;
-    LONG count = InterlockedCompareExchange(&g_gpHookCount, 0, 0);
+    LONG count = ReadAtomic32(&g_gpHookCount);
     if (count >= 1 && g_gpHooks[0].vtbl == vtbl) return g_gpHooks[0].orig;
     for (LONG i = 1; i < count; ++i) {
         if (g_gpHooks[i].vtbl == vtbl) return g_gpHooks[i].orig;
@@ -397,7 +482,7 @@ static PFN_GamepadGetCurrentReading FindGamepadOrig(IGamepad* This) {
 static PFN_RawGetCurrentReading FindRawOrig(IRawGameController* This) {
     if (!This) return NULL;
     void** vtbl = *(void***)This;
-    LONG count = InterlockedCompareExchange(&g_rawHookCount, 0, 0);
+    LONG count = ReadAtomic32(&g_rawHookCount);
     if (count >= 1 && g_rawHooks[0].vtbl == vtbl) return g_rawHooks[0].orig;
     for (LONG i = 1; i < count; ++i) {
         if (g_rawHooks[i].vtbl == vtbl) return g_rawHooks[i].orig;
@@ -487,14 +572,22 @@ static HRESULT ProcessGamepadReading(IGamepad* This, GamepadReading* value, PFN_
     }
 
     ReloadConfigIfNeeded(false);
-    AcquireSRWLockShared(&g_cfgLock);
-    AntiDeadzoneConfig cfg = g_cfg;
-    ReleaseSRWLockShared(&g_cfgLock);
+    AntiDeadzoneConfig cfg = GetEffectiveConfig();
 
     if (!cfg.enabled) return hr;
 
-    ApplySteamAntiDeadzoneD(&value->LeftThumbstickX,  &value->LeftThumbstickY,  cfg.leftAntiDz,  cfg.leftBuffer,  cfg.shape);
-    ApplySteamAntiDeadzoneD(&value->RightThumbstickX, &value->RightThumbstickY, cfg.rightAntiDz, cfg.rightBuffer, cfg.shape);
+    // Snap 16-bit unsigned HID center quantization (32768/65535 -> +1.5e-5) to exact 0.0
+    // so centered zero-drift sticks never get boosted into diagonal drift when Buffer == 0%.
+    if (cfg.leftAntiDz > 0.0f) {
+        if (fabs(value->LeftThumbstickX) < 0.0001) value->LeftThumbstickX = 0.0;
+        if (fabs(value->LeftThumbstickY) < 0.0001) value->LeftThumbstickY = 0.0;
+        ApplySteamAntiDeadzoneD(&value->LeftThumbstickX, &value->LeftThumbstickY, cfg.leftAntiDz, cfg.leftBuffer, cfg.shape);
+    }
+    if (cfg.rightAntiDz > 0.0f) {
+        if (fabs(value->RightThumbstickX) < 0.0001) value->RightThumbstickX = 0.0;
+        if (fabs(value->RightThumbstickY) < 0.0001) value->RightThumbstickY = 0.0;
+        ApplySteamAntiDeadzoneD(&value->RightThumbstickX, &value->RightThumbstickY, cfg.rightAntiDz, cfg.rightBuffer, cfg.shape);
+    }
     return hr;
 }
 
@@ -578,9 +671,7 @@ static HRESULT ProcessRawReading(
     // so centered zero-drift sticks never get boosted into diagonal drift when Buffer == 0%.
     if (axisArray && axisArrayLength >= 4) {
         ReloadConfigIfNeeded(false);
-        AcquireSRWLockShared(&g_cfgLock);
-        AntiDeadzoneConfig cfg = g_cfg;
-        ReleaseSRWLockShared(&g_cfgLock);
+        AntiDeadzoneConfig cfg = GetEffectiveConfig();
         if (cfg.enabled) {
             double lx = axisArray[0] * 2.0 - 1.0;
             double ly = axisArray[1] * 2.0 - 1.0;
@@ -1294,6 +1385,24 @@ static void EnsureNotInlineHookedOver() {
 
 static void EnsureVersion();
 
+static void CleanupWgiThreadResources() {
+    PVOID cookie = InterlockedExchangePointer(&g_ldrCookie, NULL);
+    if (cookie) {
+        HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+        if (ntdll) {
+            auto unreg = (PFN_LdrUnregisterDllNotification)GetProcAddress(ntdll, "LdrUnregisterDllNotification");
+            if (unreg) unreg(cookie);
+        }
+    }
+    HANDLE hWgi = (HANDLE)InterlockedExchangePointer((PVOID*)&g_wgiEvent, NULL);
+    if (hWgi) CloseHandle(hWgi);
+    HANDLE hOv = (HANDLE)InterlockedExchangePointer((PVOID*)&g_overlayEvent, NULL);
+    if (hOv) CloseHandle(hOv);
+    HANDLE hPs = (HANDLE)InterlockedExchangePointer((PVOID*)&g_psModEvent, NULL);
+    if (hPs) CloseHandle(hPs);
+    InterlockedExchange(&g_wgiThreadDone, 1);
+}
+
 static DWORD WINAPI WgiHookThread(LPVOID) {
     // Eagerly load version.dll.original (e.g., OptiScaler / ASI loader) even if game never calls GetFileVersionInfo*.
     EnsureVersion();
@@ -1333,7 +1442,7 @@ static DWORD WINAPI WgiHookThread(LPVOID) {
         if (g_wgiEvent) waits[nWaits++] = g_wgiEvent;
         if (g_psModEvent) waits[nWaits++] = g_psModEvent;
         if (nWaits == 0) {
-            InterlockedExchange(&g_wgiThreadDone, 1);
+            CleanupWgiThreadResources();
             return 0;
         }
         while (GetModuleHandleW(L"Windows.Gaming.Input.dll") == NULL) {
@@ -1354,12 +1463,18 @@ static DWORD WINAPI WgiHookThread(LPVOID) {
 
     HMODULE hWinrt = LoadLibraryW(L"api-ms-win-core-winrt-l1-1-0.dll");
     HMODULE hStr   = LoadLibraryW(L"api-ms-win-core-winrt-string-l1-1-0.dll");
-    if (!hWinrt || !hStr) return 0;
+    if (!hWinrt || !hStr) {
+        CleanupWgiThreadResources();
+        return 0;
+    }
 
     auto pRoInitialize    = (PFN_RoInitialize)GetProcAddress(hWinrt, "RoInitialize");
     g_pRoGetActFactory    = (PFN_RoGetActivationFactory)GetProcAddress(hWinrt, "RoGetActivationFactory");
     g_pWinCreateStrRef    = (PFN_WindowsCreateStringReference)GetProcAddress(hStr, "WindowsCreateStringReference");
-    if (!pRoInitialize || !g_pRoGetActFactory || !g_pWinCreateStrRef) return 0;
+    if (!pRoInitialize || !g_pRoGetActFactory || !g_pWinCreateStrRef) {
+        CleanupWgiThreadResources();
+        return 0;
+    }
 
     HRESULT hrInit = pRoInitialize(RO_INIT_MULTITHREADED);
     (void)hrInit; // S_OK, S_FALSE, or RPC_E_CHANGED_MODE are all usable
@@ -1401,17 +1516,8 @@ static DWORD WINAPI WgiHookThread(LPVOID) {
     // Final pass for any PlayStation/SDL input DLL loaded during WGI startup.
     PsScanAndPatchLoadedModules();
 
-    // Unregister DLL notification now that WGI and any Steam Overlay detour are handled.
-    PVOID cookie = InterlockedExchangePointer(&g_ldrCookie, NULL);
-    if (cookie) {
-        HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
-        if (ntdll) {
-            auto unreg = (PFN_LdrUnregisterDllNotification)GetProcAddress(ntdll, "LdrUnregisterDllNotification");
-            if (unreg) unreg(cookie);
-        }
-    }
-
-    InterlockedExchange(&g_wgiThreadDone, 1);
+    // Unregister DLL notification and close startup event handles now that WGI & Steam Overlay are handled.
+    CleanupWgiThreadResources();
     return 0;
 }
 
@@ -1619,9 +1725,12 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID lpvReserved) {
         if (view) UnmapViewOfFile(view);
         if (g_hBlockMap) { CloseHandle(g_hBlockMap); g_hBlockMap = NULL; }
         if (InterlockedCompareExchange(&g_wgiThreadDone, 0, 0) != 0) {
-            if (g_wgiEvent) { CloseHandle(g_wgiEvent); g_wgiEvent = NULL; }
-            if (g_overlayEvent) { CloseHandle(g_overlayEvent); g_overlayEvent = NULL; }
-            if (g_psModEvent) { CloseHandle(g_psModEvent); g_psModEvent = NULL; }
+            HANDLE hWgi = (HANDLE)InterlockedExchangePointer((PVOID*)&g_wgiEvent, NULL);
+            if (hWgi) CloseHandle(hWgi);
+            HANDLE hOv = (HANDLE)InterlockedExchangePointer((PVOID*)&g_overlayEvent, NULL);
+            if (hOv) CloseHandle(hOv);
+            HANDLE hPs = (HANDLE)InterlockedExchangePointer((PVOID*)&g_psModEvent, NULL);
+            if (hPs) CloseHandle(hPs);
         }
     }
     return TRUE;

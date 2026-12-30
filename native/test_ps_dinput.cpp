@@ -7,6 +7,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define DIRECTINPUT_VERSION 0x0800
 #include <windows.h>
+#include <intrin.h>
 #include <roapi.h>
 #include <winstring.h>
 #include <windows.gaming.input.h>
@@ -23,6 +24,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <cmath>
+#include <limits>
 #include <vector>
 
 #pragma warning(push)
@@ -312,6 +314,7 @@ static void TestPlayStation() {
     HANDLE fakeRawDev = (HANDLE)(uintptr_t)0xBEEF5678;
     AcquireSRWLockExclusive(&g_psLock);
     g_psRawCache[0] = { fakeRawDev, PsKind::DualSense, true };
+    if (g_psRawHighWater < 1) g_psRawHighWater = 1;
     ReleaseSRWLockExclusive(&g_psLock);
 
     uint8_t rawBuf[256] = {};
@@ -741,9 +744,332 @@ static void TestBuiltDllExports() {
     std::puts("[PASS] Built DLL exports, XInput910 ordinals & ProductName verified");
 }
 
+static LONG FloatBits(float v) {
+    LONG b = 0;
+    std::memcpy(&b, &v, sizeof(b));
+    return b;
+}
+
+static void TestLivePreviewAndConcurrency() {
+    volatile LONG fakeShm[16] = {};
+    const uint32_t kHash = 0x12345678u;
+
+    auto writeLive = [&](volatile LONG* shm, LONG evenSeq, uint32_t hash, LONG en, LONG shape,
+                         float lAd, float lBuf, float rAd, float rBuf) {
+        shm[2] = evenSeq - 1;
+        MemoryBarrier();
+        shm[3] = (LONG)hash;
+        shm[4] = en;
+        shm[5] = shape;
+        shm[6] = FloatBits(lAd);
+        shm[7] = FloatBits(lBuf);
+        shm[8] = FloatBits(rAd);
+        shm[9] = FloatBits(rBuf);
+        MemoryBarrier();
+        shm[2] = evenSeq;
+    };
+
+    // --- 1. WGI + PlayStation live preview ---
+    {
+        using namespace adz_wgi_test;
+        volatile LONG* prevPtr = g_pBlockFlag;
+        LONG prevHasGen = g_hasConfigGen;
+        LONG prevHasLive = g_hasLiveCfg;
+        uint32_t prevHash = g_cachedDirHash;
+        LONG prevLoaded = g_iniLoadedOnce;
+        AntiDeadzoneConfig prevCfg = g_cfg;
+
+        std::memset((void*)fakeShm, 0, sizeof(fakeShm));
+        g_pBlockFlag = fakeShm;
+        g_hasConfigGen = 1;
+        g_hasLiveCfg = 1;
+        g_cachedDirHash = kHash;
+        g_iniLoadedOnce = 1;
+        g_lastConfigGen = fakeShm[1];
+        g_cfg = { 1, SHAPE_CIRCLE, 0.20f, 0.0f, 0.20f, 0.0f, 0 };
+
+        // Matching hash + 50% AD -> PsProcessReport applies 50% immediately
+        writeLive(fakeShm, 2, kHash, 1, SHAPE_CIRCLE, 50.0f, 0.0f, 0.0f, 0.0f);
+        AntiDeadzoneConfig eff = GetEffectiveConfig();
+        CHECK(eff.enabled == 1 && std::fabs(eff.leftAntiDz - 0.50f) < 0.0001f);
+        uint8_t ds5[64] = {};
+        ds5[0] = 0x01;
+        ds5[1] = 192; // ~ +0.50
+        ds5[2] = 128; ds5[3] = 128; ds5[4] = 128;
+        CHECK(PsProcessReport(PsKind::DualSense, ds5, 64));
+        CHECK(std::abs((int)ds5[1] - 224) <= 2); // 0.50 + 0.50*0.50 = 0.75 -> ~224
+
+        // Wrong hash -> stays at 20%
+        writeLive(fakeShm, 4, kHash ^ 1u, 1, SHAPE_CIRCLE, 50.0f, 0.0f, 0.0f, 0.0f);
+        eff = GetEffectiveConfig();
+        CHECK(std::fabs(eff.leftAntiDz - 0.20f) < 0.0001f);
+
+        // Odd seq -> ignored
+        fakeShm[2] = 5;
+        fakeShm[3] = (LONG)kHash;
+        fakeShm[6] = FloatBits(80.0f);
+        eff = GetEffectiveConfig();
+        CHECK(std::fabs(eff.leftAntiDz - 0.20f) < 0.0001f);
+
+        // enabled = 0 via live preview
+        writeLive(fakeShm, 6, kHash, 0, SHAPE_CIRCLE, 50.0f, 0.0f, 0.0f, 0.0f);
+        eff = GetEffectiveConfig();
+        CHECK(eff.enabled == 0);
+
+        // Shape switch to SHAPE_SQUARE
+        writeLive(fakeShm, 8, kHash, 1, SHAPE_SQUARE, 35.0f, 5.0f, 25.0f, 2.0f);
+        eff = GetEffectiveConfig();
+        CHECK(eff.enabled == 1 && eff.shape == SHAPE_SQUARE);
+        CHECK(std::fabs(eff.leftAntiDz - 0.35f) < 0.0001f && std::fabs(eff.leftBuffer - 0.05f) < 0.0001f);
+
+        // NaN / Inf / out-of-range sanitization & clamping
+        float nanV = std::numeric_limits<float>::quiet_NaN();
+        float infV = std::numeric_limits<float>::infinity();
+        writeLive(fakeShm, 10, kHash, 1, 99, nanV, infV, 250.0f, -10.0f);
+        eff = GetEffectiveConfig();
+        CHECK(eff.shape == SHAPE_CIRCLE);
+        CHECK(eff.leftAntiDz == 0.0f && eff.leftBuffer == 0.0f);
+        CHECK(std::fabs(eff.rightAntiDz - 1.0f) < 0.0001f && eff.rightBuffer == 0.0f);
+
+        // Clear (dir_hash = 0) -> reverts to base g_cfg (20%)
+        writeLive(fakeShm, 12, 0, 0, SHAPE_CIRCLE, 0.0f, 0.0f, 0.0f, 0.0f);
+        eff = GetEffectiveConfig();
+        CHECK(eff.enabled == 1 && eff.shape == SHAPE_CIRCLE && std::fabs(eff.leftAntiDz - 0.20f) < 0.0001f);
+
+        // IGamepad 16-bit unsigned HID center-quantization snap (zero ghost drift at 95% AD & 0% buffer!)
+        g_cfg = { 1, SHAPE_CIRCLE, 0.95f, 0.0f, 0.20f, 0.0f, 0 };
+        auto stubOrig = [](IGamepad*, GamepadReading* out) -> HRESULT {
+            out->Timestamp = 1;
+            out->Buttons = GamepadButtons_None;
+            out->LeftTrigger = 0.0;
+            out->RightTrigger = 0.0;
+            out->LeftThumbstickX = 0.000015259;
+            out->LeftThumbstickY = -0.000015259;
+            out->RightThumbstickX = 0.5;
+            out->RightThumbstickY = 0.0;
+            return S_OK;
+        };
+        GamepadReading r = {};
+        CHECK(SUCCEEDED(ProcessGamepadReading(nullptr, &r, stubOrig)));
+        CHECK(r.LeftThumbstickX == 0.0 && r.LeftThumbstickY == 0.0);
+        CHECK(std::fabs(r.RightThumbstickX - 0.60) < 0.001);
+
+        g_pBlockFlag = prevPtr;
+        g_hasConfigGen = prevHasGen;
+        g_hasLiveCfg = prevHasLive;
+        g_cachedDirHash = prevHash;
+        g_iniLoadedOnce = prevLoaded;
+        g_cfg = prevCfg;
+    }
+
+    // --- 2. DirectInput 8 live preview ---
+    {
+        using namespace adz_di8_test;
+        volatile LONG* prevPtr = g_pBlockFlag;
+        LONG prevHasGen = g_hasConfigGen;
+        LONG prevHasLive = g_hasLiveCfg;
+        uint32_t prevHash = g_cachedDirHash;
+        LONG prevLoaded = g_iniLoadedOnce;
+        AntiDeadzoneConfig prevCfg = g_cfg;
+
+        std::memset((void*)fakeShm, 0, sizeof(fakeShm));
+        g_pBlockFlag = fakeShm;
+        g_hasConfigGen = 1;
+        g_hasLiveCfg = 1;
+        g_cachedDirHash = kHash;
+        g_iniLoadedOnce = 1;
+        g_lastConfigGen = fakeShm[1];
+        g_cfg = { 1, SHAPE_CIRCLE, 0.20f, 0.0f, 0.20f, 0.0f, 0 };
+
+        FakeDiDevice xb = InitFakeDev(DI8DEVTYPE_GAMEPAD, 0x045E, -32768, 32767);
+        xb.state.lX = 16384; xb.state.lY = 0;
+        AttachDInputDevice(&xb, true);
+        auto getFn = (PFN_DevGetDeviceState)xb.vtbl[9];
+        auto relFn = (PFN_DevRelease)xb.vtbl[2];
+        DIJOYSTATE js = {};
+
+        // Matching hash + 50% AD -> Hook_DevGetDeviceState outputs ~24575
+        writeLive(fakeShm, 2, kHash, 1, SHAPE_CIRCLE, 50.0f, 0.0f, 0.0f, 0.0f);
+        CHECK(SUCCEEDED(getFn(&xb, sizeof(js), &js)));
+        CHECK(std::abs(js.lX - 24575) <= 4);
+
+        // Wrong hash -> stays at 20% (~19660)
+        writeLive(fakeShm, 4, kHash ^ 0xFFu, 1, SHAPE_CIRCLE, 50.0f, 0.0f, 0.0f, 0.0f);
+        CHECK(SUCCEEDED(getFn(&xb, sizeof(js), &js)));
+        CHECK(std::abs(js.lX - 19660) <= 4);
+
+        // Odd seq -> ignored (stays at 20%)
+        fakeShm[2] = 5;
+        fakeShm[3] = (LONG)kHash;
+        fakeShm[6] = FloatBits(60.0f);
+        CHECK(SUCCEEDED(getFn(&xb, sizeof(js), &js)));
+        CHECK(std::abs(js.lX - 19660) <= 4);
+
+        // enabled = 0 -> raw 16384
+        writeLive(fakeShm, 6, kHash, 0, SHAPE_CIRCLE, 50.0f, 0.0f, 0.0f, 0.0f);
+        CHECK(SUCCEEDED(getFn(&xb, sizeof(js), &js)));
+        CHECK(js.lX == 16384);
+
+        // Clear -> reverts to 20% (~19660)
+        writeLive(fakeShm, 8, 0, 0, SHAPE_CIRCLE, 0.0f, 0.0f, 0.0f, 0.0f);
+        CHECK(SUCCEEDED(getFn(&xb, sizeof(js), &js)));
+        CHECK(std::abs(js.lX - 19660) <= 4);
+
+        CHECK(relFn(&xb) == 0);
+        g_pBlockFlag = prevPtr;
+        g_hasConfigGen = prevHasGen;
+        g_hasLiveCfg = prevHasLive;
+        g_cachedDirHash = prevHash;
+        g_iniLoadedOnce = prevLoaded;
+        g_cfg = prevCfg;
+    }
+
+    // --- 3. Multi-threaded seqlock stress test (1 writer, 2 readers, 50,000 updates) ---
+    {
+        using namespace adz_wgi_test;
+        volatile LONG* prevPtr = g_pBlockFlag;
+        LONG prevHasGen = g_hasConfigGen;
+        LONG prevHasLive = g_hasLiveCfg;
+        uint32_t prevHash = g_cachedDirHash;
+        AntiDeadzoneConfig prevCfg = g_cfg;
+
+        std::memset((void*)fakeShm, 0, sizeof(fakeShm));
+        g_pBlockFlag = fakeShm;
+        g_hasConfigGen = 1;
+        g_hasLiveCfg = 1;
+        g_cachedDirHash = kHash;
+        // Base config matches state A so falling back on odd seq is always pure state A.
+        g_cfg = { 1, SHAPE_CIRCLE, 0.20f, 0.0f, 0.20f, 0.0f, 0 };
+
+        struct StressCtx {
+            volatile LONG* shm;
+            volatile LONG done;
+            volatile LONG tornCount;
+            volatile LONG reads;
+        } ctx = { fakeShm, 0, 0, 0 };
+
+        auto readerProc = [](LPVOID param) -> DWORD {
+            StressCtx* c = (StressCtx*)param;
+            while (InterlockedCompareExchange(&c->done, 0, 0) == 0) {
+                AntiDeadzoneConfig cfg = GetEffectiveConfig();
+                bool isA = (cfg.shape == SHAPE_CIRCLE &&
+                            std::fabs(cfg.leftAntiDz - 0.20f) < 0.0005f &&
+                            std::fabs(cfg.rightAntiDz - 0.20f) < 0.0005f);
+                bool isB = (cfg.shape == SHAPE_SQUARE &&
+                            std::fabs(cfg.leftAntiDz - 0.60f) < 0.0005f &&
+                            std::fabs(cfg.rightAntiDz - 0.60f) < 0.0005f);
+                if (!isA && !isB) {
+                    InterlockedIncrement(&c->tornCount);
+                }
+                InterlockedIncrement(&c->reads);
+            }
+            return 0;
+        };
+
+        HANDLE r1 = CreateThread(NULL, 0, readerProc, &ctx, 0, NULL);
+        HANDLE r2 = CreateThread(NULL, 0, readerProc, &ctx, 0, NULL);
+        CHECK(r1 && r2);
+
+        for (int i = 1; i <= 50000; ++i) {
+            bool b = (i & 1) != 0;
+            LONG seq = i * 2;
+            writeLive(fakeShm, seq, kHash, 1,
+                      b ? SHAPE_SQUARE : SHAPE_CIRCLE,
+                      b ? 60.0f : 20.0f, 0.0f,
+                      b ? 60.0f : 20.0f, 0.0f);
+        }
+        InterlockedExchange(&ctx.done, 1);
+        WaitForSingleObject(r1, INFINITE);
+        WaitForSingleObject(r2, INFINITE);
+        CloseHandle(r1);
+        CloseHandle(r2);
+
+        std::printf("[STRESS] Seqlock: 50,000 writes, %ld concurrent reads, %ld torn\n",
+                    ctx.reads, ctx.tornCount);
+        CHECK(ctx.reads > 0);
+        CHECK(ctx.tornCount == 0);
+
+        // --- 4. Idle fast-path micro-benchmark (1,000,000 calls) ---
+        std::memset((void*)fakeShm, 0, sizeof(fakeShm));
+        AntiDeadzoneConfig dummy = g_cfg;
+        volatile int sink = 0;
+        const int BENCH_N = 1000000;
+        double t0 = NowNs();
+        for (int i = 0; i < BENCH_N; ++i) {
+            if (ReadLivePreviewConfig(&dummy, 1.0f)) sink++;
+        }
+        double nsPerCall = (NowNs() - t0) / BENCH_N;
+        CHECK(sink == 0);
+        std::printf("[BENCH] ReadLivePreviewConfig idle fast-path (seq==0): %.2f ns/call\n", nsPerCall);
+
+        // --- 5. Lock-free g_cfg seqlock stress test (1 writer, 2 readers, 50,000 updates) ---
+        {
+            g_cfgSeq = 0;
+            g_cfg = { 1, SHAPE_CIRCLE, 0.15f, 0.0f, 0.15f, 0.0f, 0 };
+            struct CfgStress {
+                volatile LONG done;
+                volatile LONG torn;
+                volatile LONG reads;
+            } cctx = { 0, 0, 0 };
+            auto cfgReader = [](LPVOID p) -> DWORD {
+                CfgStress* c = (CfgStress*)p;
+                while (ReadAtomic32(&c->done) == 0) {
+                    AntiDeadzoneConfig cfg = ReadIniConfigSnapshot();
+                    bool isA = (cfg.shape == SHAPE_CIRCLE && std::fabs(cfg.leftAntiDz - 0.15f) < 0.0005f && std::fabs(cfg.rightAntiDz - 0.15f) < 0.0005f);
+                    bool isB = (cfg.shape == SHAPE_SQUARE && std::fabs(cfg.leftAntiDz - 0.45f) < 0.0005f && std::fabs(cfg.rightAntiDz - 0.45f) < 0.0005f);
+                    if (!isA && !isB) InterlockedIncrement(&c->torn);
+                    InterlockedIncrement(&c->reads);
+                }
+                return 0;
+            };
+            HANDLE cr1 = CreateThread(NULL, 0, cfgReader, &cctx, 0, NULL);
+            HANDLE cr2 = CreateThread(NULL, 0, cfgReader, &cctx, 0, NULL);
+            CHECK(cr1 && cr2);
+            for (int i = 1; i <= 50000; ++i) {
+                bool b = (i & 1) != 0;
+                AcquireSRWLockExclusive(&g_cfgLock);
+                InterlockedIncrement(&g_cfgSeq);
+                g_cfg.shape = b ? SHAPE_SQUARE : SHAPE_CIRCLE;
+                g_cfg.leftAntiDz = b ? 0.45f : 0.15f;
+                g_cfg.rightAntiDz = b ? 0.45f : 0.15f;
+                InterlockedIncrement(&g_cfgSeq);
+                ReleaseSRWLockExclusive(&g_cfgLock);
+            }
+            InterlockedExchange(&cctx.done, 1);
+            WaitForSingleObject(cr1, INFINITE);
+            WaitForSingleObject(cr2, INFINITE);
+            CloseHandle(cr1);
+            CloseHandle(cr2);
+            std::printf("[STRESS] g_cfg seqlock: 50,000 writes, %ld concurrent reads, %ld torn\n",
+                        cctx.reads, cctx.torn);
+            CHECK(cctx.reads > 0 && cctx.torn == 0);
+        }
+
+        // --- 6. CloseHandle non-HID bloom fast-path benchmark ---
+        {
+            HANDLE fakeHandle = (HANDLE)(uintptr_t)0x12345678;
+            double tc0 = NowNs();
+            for (int i = 0; i < BENCH_N; ++i) {
+                PsEvictHidHandle(fakeHandle);
+            }
+            double nsClose = (NowNs() - tc0) / BENCH_N;
+            std::printf("[BENCH] PsEvictHidHandle non-HID fast-path: %.2f ns/call\n", nsClose);
+        }
+
+        g_pBlockFlag = prevPtr;
+        g_hasConfigGen = prevHasGen;
+        g_hasLiveCfg = prevHasLive;
+        g_cachedDirHash = prevHash;
+        g_cfg = prevCfg;
+    }
+
+    std::puts("[PASS] Live shared-memory preview & seqlock stress tests");
+}
+
 int main() {
     TestPlayStation();
     TestDInput8();
+    TestLivePreviewAndConcurrency();
     TestBuiltDllExports();
     std::puts("=== ALL PS HID & DINPUT8 TESTS PASSED ===");
     return 0;
