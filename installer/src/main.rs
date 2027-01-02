@@ -411,7 +411,7 @@ fn register_uninstall_entry(exe: &Path, dir: &Path) {
     let total_kb = (PAYLOAD_LENS.iter().sum::<usize>() / 1024).max(1) as u32;
     set_reg_sz(UNINSTALL_KEY_PATH, "DisplayName", "Anti-Deadzone Manager");
     set_reg_sz(UNINSTALL_KEY_PATH, "DisplayIcon", &format!("{exe_s},0"));
-    set_reg_sz(UNINSTALL_KEY_PATH, "DisplayVersion", env!("CARGO_PKG_VERSION"));
+    set_reg_sz(UNINSTALL_KEY_PATH, "DisplayVersion", "1.1.5.1");
     set_reg_sz(UNINSTALL_KEY_PATH, "Publisher", "Anti-Deadzone Manager");
     set_reg_sz(UNINSTALL_KEY_PATH, "InstallLocation", &dir_s);
     set_reg_sz(UNINSTALL_KEY_PATH, "UninstallString", &format!("\"{exe_s}\" --uninstall"));

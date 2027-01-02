@@ -1009,20 +1009,23 @@ impl Canvas {
                     GdipDeleteBrush(br);
                 }
                 IconKind::ShapeCross => {
-                    // Rounded square frame + centered axial '+' cross
-                    let (l, t, w, h, rad) = (-4.6f32, -4.6f32, 9.2f32, 9.2f32, 1.4f32);
-                    let d = rad * 2.0;
+                    // Crisp hollow '+' axial cross outline (no square frame)
+                    let a = 1.65f32;
+                    let r = 4.7f32;
+                    let pts: [PointF; 12] = [
+                        PointF { x: -a, y: -r }, PointF { x: a, y: -r },
+                        PointF { x: a, y: -a },  PointF { x: r, y: -a },
+                        PointF { x: r, y: a },   PointF { x: a, y: a },
+                        PointF { x: a, y: r },   PointF { x: -a, y: r },
+                        PointF { x: -a, y: a },  PointF { x: -r, y: a },
+                        PointF { x: -r, y: -a }, PointF { x: -a, y: -a },
+                    ];
                     let mut gp: *mut GpPath = std::ptr::null_mut();
                     GdipCreatePath(FILL_MODE_ALTERNATE, &mut gp);
-                    GdipAddPathArc(gp, l, t, d, d, 180.0, 90.0);
-                    GdipAddPathArc(gp, l + w - d, t, d, d, 270.0, 90.0);
-                    GdipAddPathArc(gp, l + w - d, t + h - d, d, d, 0.0, 90.0);
-                    GdipAddPathArc(gp, l, t + h - d, d, d, 90.0, 90.0);
+                    GdipAddPathPolygon(gp, pts.as_ptr(), pts.len() as i32);
                     GdipClosePathFigure(gp);
                     GdipDrawPath(self.g, pen, gp);
                     GdipDeletePath(gp);
-                    GdipDrawLine(self.g, pen, -2.5, 0.0, 2.5, 0.0);
-                    GdipDrawLine(self.g, pen, 0.0, -2.5, 0.0, 2.5);
                 }
                 IconKind::None => {}
             }

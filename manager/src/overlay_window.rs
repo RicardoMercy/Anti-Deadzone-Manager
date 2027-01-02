@@ -1527,7 +1527,7 @@ impl OverlayState {
             6 => RectF::new(self.p(602), self.p(8), self.p(34), self.p(28)), // HDR sun brightness
             7 => {
                 let x = if self.hdr.is_some() { 560 } else { 602 };
-                RectF::new(self.p(x), self.p(8), self.p(34), self.p(28)) // shape (Circle / Cross / Square)
+                RectF::new(self.p(x), self.p(8), self.p(34), self.p(28)) // shape (Circle / Cross)
             }
             _ => RectF::new(0.0, 0.0, 0.0, 0.0),
         }
@@ -1854,7 +1854,7 @@ impl OverlayState {
         if !self.move_mode && (self.hover_btn == 7 || self.focus_index == 7) {
             let r7 = self.btn_rect(7);
             let axial = self.is_axial_shape();
-            let pw = if axial { self.p(98) } else { self.p(56) };
+            let pw = self.p(56);
             let ph = self.p(20);
             let tip = RectF::new(
                 (r7.x + (r7.w - pw) * 0.5).clamp(self.p(8), self.width as f32 - pw - self.p(8)),
@@ -1864,7 +1864,7 @@ impl OverlayState {
             );
             c.fill_round_rect(tip, self.p(5), theme::ELEVATED);
             c.draw_round_rect(tip, self.p(5), theme::BTN_FOCUS_BORDER, 1.0);
-            let txt = if axial { "Cross / Square" } else { "Circle" };
+            let txt = if axial { "Cross" } else { "Circle" };
             c.draw_text(txt, tip, self.pt(7.75), true, theme::TEXT, HAlign::Center, false);
         }
     }
@@ -1972,7 +1972,7 @@ impl OverlayState {
             if let Some(g) = g_select {
                 row.push(FooterItem::new(
                     vec![g],
-                    if axial { "Circle" } else { "Cross / Square" },
+                    if axial { "Circle" } else { "Cross" },
                     dim,
                 ));
             }
@@ -2222,7 +2222,7 @@ impl OverlayState {
                 )
             } else {
                 format!(
-                    "◄/► Select  |  {} Cross / Square  |  ▼ Sliders  |  {} / {} Close",
+                    "◄/► Select  |  {} Cross  |  ▼ Sliders  |  {} / {} Close",
                     select, back, toggle
                 )
             };
@@ -3219,7 +3219,7 @@ mod tests {
         assert!(matches!(acts.last(), Some(OverlayAction::SettingsChanged(s)) if s.shape == "circle"));
         assert!(!ov.is_axial_shape());
 
-        // Right-click on button 7 does NOT reset (no Reset option on Circle / Cross / Square).
+        // Right-click on button 7 does NOT reset (no Reset option on Circle / Cross).
         ov.settings.shape = String::new();
         assert!(!ov.is_axial_shape());
         ov.settings.shape = "unknown".to_string();
@@ -3236,7 +3236,8 @@ mod tests {
         ov.focus_index = 7;
         ov.focused_by_mouse = false;
         let (h_circle_pad, _) = ov.footer_hint(&b);
-        assert!(h_circle_pad.contains("Cross / Square"));
+        assert!(h_circle_pad.contains("Cross"));
+        assert!(!h_circle_pad.contains("Square"));
         assert!(!h_circle_pad.contains("Reset"));
         let acts = ov.press_focused();
         assert!(matches!(acts.last(), Some(OverlayAction::SettingsChanged(s)) if s.shape == "cross"));
@@ -3251,10 +3252,11 @@ mod tests {
         ov.settings.shape = "circle".to_string();
         ov.pad_style = PadStyle::PlayStation5;
         let (h_ps, _) = ov.footer_hint(&b);
-        assert!(h_ps.contains("✕ Cross / Square"));
+        assert!(h_ps.contains("✕ Cross"));
         ov.focused_by_mouse = true;
         let (h_mouse_circle, _) = ov.footer_hint(&b);
-        assert!(h_mouse_circle.contains("✕ Cross / Square"));
+        assert!(h_mouse_circle.contains("✕ Cross"));
+        assert!(!h_mouse_circle.contains("Square"));
         assert!(!h_mouse_circle.contains("Click"));
         ov.toggle_shape();
         let (h_mouse_axial, _) = ov.footer_hint(&b);

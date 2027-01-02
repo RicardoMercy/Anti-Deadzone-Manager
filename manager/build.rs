@@ -5,6 +5,11 @@ fn main() {
         res.set_icon("app.ico");
         res.set("ProductName", "Anti-Deadzone Manager");
         res.set("FileDescription", "Anti-Deadzone Manager");
+        let ver_u64 = (1u64 << 48) | (1u64 << 32) | (5u64 << 16) | 1u64;
+        res.set_version_info(winres::VersionInfo::FILEVERSION, ver_u64);
+        res.set_version_info(winres::VersionInfo::PRODUCTVERSION, ver_u64);
+        res.set("FileVersion", "1.1.5.1");
+        res.set("ProductVersion", "1.1.5.1");
         res.set("OriginalFilename", "Anti-Deadzone Manager.exe");
         res.compile().expect("failed to compile Windows resource");
         // Embed requireAdministrator on release builds so manual launches always run elevated

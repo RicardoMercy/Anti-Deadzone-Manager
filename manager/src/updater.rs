@@ -1020,6 +1020,8 @@ mod tests {
         assert!(is_newer("1.0.1", "1.0.0"));
         assert!(is_newer("v1.1.0", "1.0.9"));
         assert!(is_newer("1.0.0.1", "1.0.0"));
+        assert!(is_newer("1.1.5.1", "1.1.5"));
+        assert!(is_newer("1.1.6", "1.1.5.1"));
         assert!(!is_newer("1.0.0", "1.0.0"));
         assert!(!is_newer("0.9.9", "1.0.0"));
         assert!(!is_newer("bad", "1.0.0"));

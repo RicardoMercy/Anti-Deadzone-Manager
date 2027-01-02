@@ -638,7 +638,7 @@ pub fn rhi_data_dir() -> PathBuf {
     base.join("RHI")
 }
 
-pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const APP_VERSION: &str = "1.1.5.1";
 pub const DEFAULT_HDR_NITS: f32 = 203.0;
 pub const MIN_HDR_NITS: f32 = 53.0;
 pub const MAX_HDR_NITS: f32 = 1003.0;
