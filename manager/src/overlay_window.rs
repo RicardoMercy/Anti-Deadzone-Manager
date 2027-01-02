@@ -155,28 +155,35 @@ pub struct OverlayState {
     pub game: Option<GameEntry>,
     pub settings: AntiDeadzoneSettings,
     pub focus_index: i32, // -1 none, 0..3 sliders, 4 move, 5 resize, 6 hdr nits, 7 shape
+    pub editing_slider: bool,
     pub move_mode: bool,
     pub mouse_enabled: bool, // false for in-game overlay (controller-only + click-through)
     pub hdr_nits: f32,
     pub pad_style: PadStyle,
 
+    last_slider_col: u8, // 0 = Left stick, 1 = Right stick
     hover_slider: i32,
     drag_slider: i32,
     hover_btn: i32, // 4 move, 5 resize, 6 hdr nits, 7 shape
     pub tracking_mouse: bool,
     focused_by_mouse: bool,
     last_mouse_pos: (i32, i32),
+    last_screen_pos: (i32, i32),
+    ctrl_cursor_anchor: Option<(i32, i32)>,
     dragging_win: bool,
     drag_start: POINT,
     editing_val_idx: i32, // -1 none, 0..3 inline edit box
     hdr: Option<crate::hdr_overlay::HdrPresenter>,
     cached_canvas: Option<Canvas>,
     reset_backup: Option<AntiDeadzoneSettings>,
+    slider_reset_backup: Option<(usize, AntiDeadzoneSettings)>,
 }
 
-pub(crate) fn step_hdr_nits(cur: f32, delta: f32, wrap_at_max: bool) -> f32 {
-    if wrap_at_max && delta > 0.0 && cur >= crate::core::MAX_HDR_NITS - 0.5 {
+pub(crate) fn step_hdr_nits(cur: f32, delta: f32, wrap_at_ends: bool) -> f32 {
+    if wrap_at_ends && delta > 0.0 && cur >= crate::core::MAX_HDR_NITS - 0.5 {
         crate::core::MIN_HDR_NITS
+    } else if wrap_at_ends && delta < 0.0 && cur <= crate::core::MIN_HDR_NITS + 0.5 {
+        crate::core::MAX_HDR_NITS
     } else {
         (cur + delta)
             .clamp(crate::core::MIN_HDR_NITS, crate::core::MAX_HDR_NITS)
@@ -226,22 +233,27 @@ impl OverlayState {
             game: None,
             settings: AntiDeadzoneSettings::default(),
             focus_index: -1,
+            editing_slider: false,
             move_mode: false,
             mouse_enabled: true,
             hdr_nits: crate::core::load_hdr_nits(),
             pad_style: PadStyle::Xbox,
+            last_slider_col: 0,
             hover_slider: -1,
             drag_slider: -1,
             hover_btn: -1,
             tracking_mouse: false,
             focused_by_mouse: false,
             last_mouse_pos: (-99999, -99999),
+            last_screen_pos: (-99999, -99999),
+            ctrl_cursor_anchor: None,
             dragging_win: false,
             drag_start: POINT { x: 0, y: 0 },
             editing_val_idx: -1,
             hdr: None,
             cached_canvas: None,
             reset_backup: None,
+            slider_reset_backup: None,
         }
     }
 
@@ -271,6 +283,42 @@ impl OverlayState {
         self.settings.left_anti_dz >= 0.05 || self.settings.right_anti_dz >= 0.05
     }
 
+    pub fn is_editing_slider(&self) -> bool {
+        self.visible
+            && !self.move_mode
+            && self.editing_slider
+            && (0..4).contains(&self.focus_index)
+            && self.is_slider_enabled(self.focus_index as usize)
+    }
+
+    fn suppress_mouse_until_moved(&mut self) {
+        self.focused_by_mouse = false;
+        self.hover_slider = -1;
+        self.hover_btn = -1;
+        if !self.hwnd.is_null() {
+            let mut pt = POINT { x: 0, y: 0 };
+            unsafe {
+                GetCursorPos(&mut pt);
+            }
+            self.ctrl_cursor_anchor = Some((pt.x, pt.y));
+            self.last_screen_pos = (pt.x, pt.y);
+        }
+    }
+
+    pub fn exit_slider_edit(&mut self) {
+        if self.editing_slider || self.slider_reset_backup.is_some() {
+            self.suppress_mouse_until_moved();
+            self.editing_slider = false;
+            self.slider_reset_backup = None;
+            self.invalidate();
+        }
+    }
+
+    pub fn can_undo_active_slider(&self) -> bool {
+        self.editing_slider
+            && matches!(self.slider_reset_backup, Some((idx, _)) if idx as i32 == self.focus_index)
+    }
+
     pub fn can_undo(&self) -> bool {
         self.reset_backup.is_some()
     }
@@ -291,18 +339,9 @@ impl OverlayState {
         OverlayAction::SettingsChanged(self.settings.clone())
     }
 
-    pub fn reset_shape_to_default(&mut self) -> OverlayAction {
-        if !self.is_axial_shape() {
-            return OverlayAction::None;
-        }
-        self.clear_undo();
-        self.settings.shape = "circle".to_string();
-        self.invalidate();
-        OverlayAction::SettingsChanged(self.settings.clone())
-    }
-
     pub fn clear_undo(&mut self) {
         self.reset_backup = None;
+        self.slider_reset_backup = None;
     }
 
     pub fn undo(&mut self) -> OverlayAction {
@@ -330,6 +369,13 @@ impl OverlayState {
         }
         if self.focus_index == 6 && self.hdr.is_none() {
             self.focus_index = 4;
+        }
+        if self.editing_slider
+            && (!(0..4).contains(&self.focus_index)
+                || !self.is_slider_enabled(self.focus_index as usize))
+        {
+            self.editing_slider = false;
+            self.slider_reset_backup = None;
         }
     }
 
@@ -818,7 +864,6 @@ impl OverlayState {
             )
         });
         let old_cx = self.target_x + self.width / 2;
-        let old_cy = self.target_y + self.height / 2;
         let old_bottom = self.target_y + self.height;
 
         self.user_scale = clamped;
@@ -832,10 +877,8 @@ impl OverlayState {
                 (ax - (nr.x + nr.w * 0.5)).round() as i32,
                 (ay - (nr.y + nr.h * 0.5)).round() as i32,
             )
-        } else if !self.has_saved_pos {
-            (old_cx - self.width / 2, old_bottom - self.height)
         } else {
-            (old_cx - self.width / 2, old_cy - self.height / 2)
+            (old_cx - self.width / 2, old_bottom - self.height)
         };
         let (cx, cy) = self.clamp_to_virtual(nx, ny);
         self.target_x = cx;
@@ -1018,9 +1061,11 @@ impl OverlayState {
             self.move_mode = false;
             out.push(OverlayAction::MoveModeChanged(false));
         }
+        self.editing_slider = false;
+        self.slider_reset_backup = None;
         self.hide_inline_edit();
         self.tracking_mouse = false;
-        self.focused_by_mouse = false;
+        self.suppress_mouse_until_moved();
         self.sync_mouse_passthrough();
         self.sync_hdr_mode();
         self.sanitize_state();
@@ -1066,6 +1111,8 @@ impl OverlayState {
         if !self.visible {
             return out;
         }
+        self.editing_slider = false;
+        self.slider_reset_backup = None;
         self.hide_inline_edit();
         if self.move_mode {
             self.move_mode = false;
@@ -1146,7 +1193,10 @@ impl OverlayState {
             return out;
         }
         self.move_mode = on;
-        if !on {
+        if on {
+            self.editing_slider = false;
+            self.slider_reset_backup = None;
+        } else {
             self.save_position();
         }
         self.update_dwm_border();
@@ -1156,72 +1206,112 @@ impl OverlayState {
     }
 
     pub fn move_focus_vertical(&mut self, delta: i32) {
-        if self.move_mode {
+        if self.move_mode || self.editing_slider {
             return;
         }
-        self.focused_by_mouse = false;
-        // Header buttons (4=Move, 5=Resize, 6=HDR nits, 7=Shape) are ONLY reachable via Up from slider 0,
-        // never by wrapping Down from the bottom slider. Disabled Buffer rows are skipped cleanly.
+        self.suppress_mouse_until_moved();
+        // 2D grid navigation: header sits above the stick columns; Up from Anti-DZ jumps to
+        // the nearest header button (7 above Left stick, 4 above Right stick), Down from header
+        // returns to the remembered stick column. Disabled Buffer rows are skipped cleanly.
         self.focus_index = if delta > 0 {
             match self.focus_index {
-                4 | 5 | 6 | 7 => 0,
+                4 | 5 | 6 | 7 => {
+                    if self.last_slider_col == 1 {
+                        2
+                    } else {
+                        0
+                    }
+                }
                 0 => {
                     if self.is_slider_enabled(1) {
                         1
                     } else {
-                        2
+                        0
                     }
                 }
-                1 => 2,
+                1 => 0,
                 2 => {
                     if self.is_slider_enabled(3) {
                         3
                     } else {
-                        0
-                    }
-                }
-                3 => 0,
-                _ => 0,
-            }
-        } else {
-            match self.focus_index {
-                4 | 5 | 6 | 7 => self.focus_index,
-                0 => 4,
-                1 => 0,
-                2 => {
-                    if self.is_slider_enabled(1) {
-                        1
-                    } else {
-                        0
+                        2
                     }
                 }
                 3 => 2,
                 _ => 0,
             }
+        } else {
+            match self.focus_index {
+                4 | 5 | 6 | 7 => self.focus_index,
+                0 => {
+                    self.last_slider_col = 0;
+                    7
+                }
+                1 => 0,
+                2 => {
+                    self.last_slider_col = 1;
+                    4
+                }
+                3 => 2,
+                _ => 0,
+            }
         };
+        if matches!(self.focus_index, 0 | 1) {
+            self.last_slider_col = 0;
+        } else if matches!(self.focus_index, 2 | 3) {
+            self.last_slider_col = 1;
+        }
         self.invalidate();
     }
 
     pub fn move_focus_horizontal(&mut self, delta: i32) {
-        if self.move_mode {
+        if self.move_mode || self.editing_slider {
             return;
         }
-        self.focused_by_mouse = false;
-        // Only active header buttons cycle horizontally.
-        if !Self::is_header_focus(self.focus_index) {
+        self.suppress_mouse_until_moved();
+        if Self::is_header_focus(self.focus_index) {
+            let order = self.header_order();
+            let pos = order.iter().position(|&id| id == self.focus_index).unwrap_or(0);
+            let step = if delta >= 0 { 1 } else { order.len() - 1 };
+            self.focus_index = order[(pos + step) % order.len()];
+            self.invalidate();
             return;
         }
-        let order = self.header_order();
-        let pos = order.iter().position(|&id| id == self.focus_index).unwrap_or(0);
-        let step = if delta >= 0 { 1 } else { order.len() - 1 };
-        self.focus_index = order[(pos + step) % order.len()];
+        self.focus_index = match self.focus_index {
+            0 => {
+                self.last_slider_col = 1;
+                2
+            }
+            2 => {
+                self.last_slider_col = 0;
+                0
+            }
+            1 => {
+                self.last_slider_col = 1;
+                if self.is_slider_enabled(3) { 3 } else { 2 }
+            }
+            3 => {
+                self.last_slider_col = 0;
+                if self.is_slider_enabled(1) { 1 } else { 0 }
+            }
+            _ => {
+                if delta > 0 {
+                    self.last_slider_col = 1;
+                    2
+                } else {
+                    self.last_slider_col = 0;
+                    0
+                }
+            }
+        };
         self.invalidate();
     }
 
     pub fn adjust_focused(&mut self, delta: f64) -> OverlayAction {
-        if self.move_mode || !(0..4).contains(&self.focus_index) {
+        if self.move_mode || !self.editing_slider || !(0..4).contains(&self.focus_index) {
             return OverlayAction::None;
         }
+        self.suppress_mouse_until_moved();
         let idx = self.focus_index as usize;
         if !self.is_slider_enabled(idx) {
             return OverlayAction::None;
@@ -1237,10 +1327,33 @@ impl OverlayState {
         OverlayAction::SettingsChanged(self.settings.clone())
     }
 
+    pub fn reset_single_slider(&mut self, idx: usize) -> OverlayAction {
+        if matches!(self.slider_reset_backup, Some((saved_idx, _)) if saved_idx == idx) {
+            let Some((_, prev)) = self.slider_reset_backup.take() else {
+                return OverlayAction::None;
+            };
+            self.settings = prev;
+            self.hide_inline_edit();
+            self.sanitize_state();
+            self.invalidate();
+            return OverlayAction::SettingsChanged(self.settings.clone());
+        }
+        if self.get_slider_val(idx) < 0.05 {
+            return OverlayAction::None;
+        }
+        let backup = self.settings.clone();
+        self.set_slider_val(idx, 0.0);
+        // Stay on the reset Anti-DZ row so a second Y / △ immediately restores it (and its buffer).
+        self.slider_reset_backup = Some((idx, backup));
+        self.invalidate();
+        OverlayAction::SettingsChanged(self.settings.clone())
+    }
+
     pub fn reset_all_sliders(&mut self) -> OverlayAction {
         if !self.has_nonzero_settings() {
             return OverlayAction::None;
         }
+        self.slider_reset_backup = None;
         self.reset_backup = Some(self.settings.clone());
         self.settings.left_anti_dz = 0.0;
         self.settings.left_buffer = 0.0;
@@ -1257,6 +1370,10 @@ impl OverlayState {
     pub fn reset_focused(&mut self, game_hwnd: HWND) -> OverlayAction {
         if self.is_inline_editing() {
             return OverlayAction::None;
+        }
+        self.suppress_mouse_until_moved();
+        if self.editing_slider && (0..4).contains(&self.focus_index) {
+            return self.reset_single_slider(self.focus_index as usize);
         }
         if self.move_mode || self.focus_index == 4 {
             self.reset_position_for_hwnd(game_hwnd, true);
@@ -1275,7 +1392,7 @@ impl OverlayState {
             return OverlayAction::None;
         }
         if self.focus_index == 7 {
-            return self.reset_shape_to_default();
+            return OverlayAction::None;
         }
         if self.can_undo() {
             self.undo()
@@ -1288,9 +1405,34 @@ impl OverlayState {
         if self.move_mode {
             return self.set_move_mode(false);
         }
+        self.suppress_mouse_until_moved();
         match self.focus_index {
+            0..=3 if self.is_slider_enabled(self.focus_index as usize) => {
+                if self.editing_slider {
+                    self.exit_slider_edit();
+                } else {
+                    self.editing_slider = true;
+                    self.slider_reset_backup = None;
+                    self.invalidate();
+                }
+                vec![]
+            }
             4 => self.set_move_mode(true),
+            5 => vec![self.adjust_user_scale(0.20, None, true)],
+            6 => vec![self.adjust_hdr_nits(50.0, true)],
             7 => vec![self.toggle_shape()],
+            _ => vec![],
+        }
+    }
+
+    pub fn secondary_press_focused(&mut self) -> Vec<OverlayAction> {
+        if self.move_mode {
+            return vec![];
+        }
+        self.suppress_mouse_until_moved();
+        match self.focus_index {
+            5 => vec![self.adjust_user_scale(-0.20, None, true)],
+            6 => vec![self.adjust_hdr_nits(-50.0, true)],
             _ => vec![],
         }
     }
@@ -1592,18 +1734,35 @@ impl OverlayState {
         for i in 0..4 {
             let enabled = self.is_slider_enabled(i);
             let focused = enabled && !self.move_mode && self.focus_index == i as i32;
+            let editing = focused && self.editing_slider;
             if focused {
                 let rr = self.row_rect(i);
-                c.fill_round_rect(rr, self.p(5), theme::ROW_FOCUS_BG);
-                c.draw_round_rect(rr, self.p(5), theme::ROW_FOCUS_BORDER, 1.5);
+                let fill = if editing {
+                    Rgb::rgb(20, 52, 92)
+                } else {
+                    theme::ROW_FOCUS_BG
+                };
+                let border = if editing {
+                    theme::ACCENT
+                } else {
+                    theme::ROW_FOCUS_BORDER.with_alpha(150)
+                };
+                let bw = if editing { 1.8 } else { 1.1 };
+                let bar = if editing {
+                    theme::ACCENT
+                } else {
+                    theme::ROW_FOCUS_BAR.with_alpha(175)
+                };
+                let bar_w = if editing {
+                    (3.5 * self.scale).max(3.0)
+                } else {
+                    (2.5 * self.scale).max(2.0)
+                };
+                c.fill_round_rect(rr, self.p(5), fill);
+                c.draw_round_rect(rr, self.p(5), border, bw);
                 c.fill_rect(
-                    RectF::new(
-                        rr.x + self.p(2),
-                        rr.y + self.p(5),
-                        (3.0 * self.scale).max(2.5),
-                        rr.h - self.p(10),
-                    ),
-                    theme::ROW_FOCUS_BAR,
+                    RectF::new(rr.x + self.p(2), rr.y + self.p(5), bar_w, rr.h - self.p(10)),
+                    bar,
                 );
             }
 
@@ -1616,6 +1775,8 @@ impl OverlayState {
             };
             let val_col = if !enabled {
                 Rgb::rgb(82, 88, 102)
+            } else if editing {
+                Rgb::rgb(255, 255, 255)
             } else {
                 theme::TEXT
             };
@@ -1636,9 +1797,9 @@ impl OverlayState {
                 sr,
                 display_val,
                 maxes[i],
-                focused,
-                enabled && self.hover_slider == i as i32,
-                enabled && self.drag_slider == i as i32,
+                editing,
+                enabled && (self.hover_slider == i as i32 || focused),
+                enabled && (self.drag_slider == i as i32 || editing),
                 !enabled,
             );
 
@@ -1648,7 +1809,7 @@ impl OverlayState {
                 c.draw_round_rect(vr, self.p(4), theme::ACCENT, 1.0);
             } else {
                 let txt = format!("{:.1}%", display_val);
-                c.draw_text(&txt, vr, self.pt(9.0), false, val_col, HAlign::Right, false);
+                c.draw_text(&txt, vr, self.pt(9.0), editing, val_col, HAlign::Right, false);
             }
         }
 
@@ -1736,7 +1897,7 @@ impl OverlayState {
             }
             row
         } else if self.focus_index < 0 {
-            let mut row = vec![FooterItem::new(vec![PromptGlyph::DpadVert], "Select", dim)];
+            let mut row = vec![FooterItem::new(vec![PromptGlyph::DpadAll], "Select", dim)];
             if self.can_undo() {
                 if let Some(g) = g_rst {
                     row.push(FooterItem::new(vec![g], "Undo", dim));
@@ -1755,6 +1916,17 @@ impl OverlayState {
             row
         } else if self.focus_index == 5 {
             let mut row = vec![FooterItem::new(vec![PromptGlyph::DpadHoriz], "Select", dim)];
+            let x_ok = bindings.secondary_x_available();
+            let mut qa = Vec::with_capacity(2);
+            if x_ok {
+                qa.push(PromptGlyph::FaceX(style));
+            }
+            if let Some(g) = g_select {
+                qa.push(g);
+            }
+            if !qa.is_empty() {
+                row.push(FooterItem::new(qa, if x_ok { "±20%" } else { "+20%" }, dim));
+            }
             if !g_jump.is_empty() {
                 row.push(FooterItem::new(g_jump, "±10%", dim));
             }
@@ -1770,6 +1942,17 @@ impl OverlayState {
             row
         } else if self.focus_index == 6 {
             let mut row = vec![FooterItem::new(vec![PromptGlyph::DpadHoriz], "Select", dim)];
+            let x_ok = bindings.secondary_x_available();
+            let mut qa = Vec::with_capacity(2);
+            if x_ok {
+                qa.push(PromptGlyph::FaceX(style));
+            }
+            if let Some(g) = g_select {
+                qa.push(g);
+            }
+            if !qa.is_empty() {
+                row.push(FooterItem::new(qa, if x_ok { "±50" } else { "+50" }, dim));
+            }
             if !g_jump.is_empty() {
                 row.push(FooterItem::new(g_jump, "±10", dim));
             }
@@ -1793,11 +1976,6 @@ impl OverlayState {
                     dim,
                 ));
             }
-            if axial {
-                if let Some(g) = g_rst {
-                    row.push(FooterItem::new(vec![g], "Reset", dim));
-                }
-            }
             row.push(FooterItem::new(vec![PromptGlyph::DpadDown], "Sliders", dim));
             if let Some(g) = g_close {
                 row.push(FooterItem::new(vec![g], "Close", dim));
@@ -1816,16 +1994,36 @@ impl OverlayState {
                 row.push(FooterItem::new(vec![g], "Close", dim));
             }
             row
-        } else {
-            let mut row = vec![
-                FooterItem::new(vec![PromptGlyph::DpadVert], "Row", dim),
-                FooterItem::new(vec![PromptGlyph::DpadHoriz], "Adjust", dim),
-            ];
+        } else if self.editing_slider {
+            let mut row = vec![FooterItem::new(vec![PromptGlyph::DpadHoriz], "Adjust", dim)];
             if !g_jump.is_empty() {
                 row.push(FooterItem::new(g_jump, "±5%", dim));
             }
             if !g_fine.is_empty() {
                 row.push(FooterItem::new(g_fine, "±0.1%", dim));
+            }
+            if let Some(g) = g_rst {
+                row.push(FooterItem::new(
+                    vec![g],
+                    if self.can_undo_active_slider() {
+                        "Undo"
+                    } else {
+                        "Reset"
+                    },
+                    dim,
+                ));
+            }
+            if let Some(g) = g_select {
+                row.push(FooterItem::new(vec![g], "Done", dim));
+            }
+            if let Some(g) = g_close {
+                row.push(FooterItem::new(vec![g], "Close", dim));
+            }
+            row
+        } else {
+            let mut row = vec![FooterItem::new(vec![PromptGlyph::DpadAll], "Navigate", dim)];
+            if let Some(g) = g_select {
+                row.push(FooterItem::new(vec![g], "Edit", dim));
             }
             if let Some(g) = g_rst {
                 row.push(FooterItem::new(
@@ -1962,9 +2160,15 @@ impl OverlayState {
             };
             (txt, theme::TEXT_DIM)
         } else if self.focus_index == 5 {
+            let qa_hint = if bindings.secondary_x_available() {
+                format!("{}/{} ±20%", pad_mask::format_styled(pad_mask::BTN_X, style), select)
+            } else {
+                format!("{} +20%", select)
+            };
             let txt = if rst != "Unbound" {
                 format!(
-                    "◄/► Select  |  {}/{} ±10% (hold)  |  {}/{} ±5%  |  {} Reset (100%)",
+                    "◄/► Select  |  {}  |  {}/{} ±10% (hold)  |  {}/{} ±5%  |  {} Reset (100%)",
+                    qa_hint,
                     bindings.format_action_styled(crate::bindings::PadAction::JumpMinus, style),
                     bindings.format_action_styled(crate::bindings::PadAction::JumpPlus, style),
                     bindings.format_action_styled(crate::bindings::PadAction::FineMinus, style),
@@ -1973,7 +2177,8 @@ impl OverlayState {
                 )
             } else {
                 format!(
-                    "◄/► Select   |   {}/{} ±10% (hold)   |   {}/{} ±5%",
+                    "◄/► Select   |   {}   |   {}/{} ±10% (hold)   |   {}/{} ±5%",
+                    qa_hint,
                     bindings.format_action_styled(crate::bindings::PadAction::JumpMinus, style),
                     bindings.format_action_styled(crate::bindings::PadAction::JumpPlus, style),
                     bindings.format_action_styled(crate::bindings::PadAction::FineMinus, style),
@@ -1982,9 +2187,15 @@ impl OverlayState {
             };
             (txt, theme::TEXT_DIM)
         } else if self.focus_index == 6 {
+            let qa_hint = if bindings.secondary_x_available() {
+                format!("{}/{} ±50", pad_mask::format_styled(pad_mask::BTN_X, style), select)
+            } else {
+                format!("{} +50", select)
+            };
             let txt = if rst != "Unbound" {
                 format!(
-                    "◄/► Select  |  {}/{} ±10 (hold)  |  {}/{} ±1 nit  |  {} Reset (203)",
+                    "◄/► Select  |  {}  |  {}/{} ±10 (hold)  |  {}/{} ±1 nit  |  {} Reset (203)",
+                    qa_hint,
                     bindings.format_action_styled(crate::bindings::PadAction::JumpMinus, style),
                     bindings.format_action_styled(crate::bindings::PadAction::JumpPlus, style),
                     bindings.format_action_styled(crate::bindings::PadAction::FineMinus, style),
@@ -1993,7 +2204,8 @@ impl OverlayState {
                 )
             } else {
                 format!(
-                    "◄/► Select   |   {}/{} ±10 (hold)   |   {}/{} ±1 nit",
+                    "◄/► Select   |   {}   |   {}/{} ±10 (hold)   |   {}/{} ±1 nit",
+                    qa_hint,
                     bindings.format_action_styled(crate::bindings::PadAction::JumpMinus, style),
                     bindings.format_action_styled(crate::bindings::PadAction::JumpPlus, style),
                     bindings.format_action_styled(crate::bindings::PadAction::FineMinus, style),
@@ -2004,17 +2216,10 @@ impl OverlayState {
         } else if self.focus_index == 7 {
             let axial = self.is_axial_shape();
             let txt = if axial {
-                if rst != "Unbound" {
-                    format!(
-                        "◄/► Select  |  {} Circle  |  {} Reset  |  ▼ Sliders  |  {} / {} Close",
-                        select, rst, back, toggle
-                    )
-                } else {
-                    format!(
-                        "◄/► Select  |  {} Circle  |  ▼ Sliders  |  {} / {} Close",
-                        select, back, toggle
-                    )
-                }
+                format!(
+                    "◄/► Select  |  {} Circle  |  ▼ Sliders  |  {} / {} Close",
+                    select, back, toggle
+                )
             } else {
                 format!(
                     "◄/► Select  |  {} Cross / Square  |  ▼ Sliders  |  {} / {} Close",
@@ -2035,28 +2240,41 @@ impl OverlayState {
                 )
             };
             (txt, theme::TEXT_DIM)
-        } else {
-            let rst_lbl = if self.can_undo() { "Undo" } else { "Reset all" };
+        } else if self.editing_slider {
+            let rst_lbl = if self.can_undo_active_slider() { "Undo" } else { "Reset" };
             let hint = if rst != "Unbound" {
                 format!(
-                    "▲/▼ Row  |  ◄/► Adjust  |  {}/{} ±5%  |  {}/{} ±0.1%  |  {} {}  |  {} Close",
+                    "◄/► Adjust  |  {}/{} ±5%  |  {}/{} ±0.1%  |  {} {}  |  {} Done  |  {} Close",
                     bindings.format_action_styled(crate::bindings::PadAction::JumpMinus, style),
                     bindings.format_action_styled(crate::bindings::PadAction::JumpPlus, style),
                     bindings.format_action_styled(crate::bindings::PadAction::FineMinus, style),
                     bindings.format_action_styled(crate::bindings::PadAction::FinePlus, style),
                     rst,
                     rst_lbl,
+                    select,
                     back
                 )
             } else {
                 format!(
-                    "▲/▼ Row   |   ◄/► Adjust   |   {}/{} ±5%   |   {}/{} ±0.1%   |   {} Close",
+                    "◄/► Adjust  |  {}/{} ±5%  |  {}/{} ±0.1%  |  {} Done  |  {} Close",
                     bindings.format_action_styled(crate::bindings::PadAction::JumpMinus, style),
                     bindings.format_action_styled(crate::bindings::PadAction::JumpPlus, style),
                     bindings.format_action_styled(crate::bindings::PadAction::FineMinus, style),
                     bindings.format_action_styled(crate::bindings::PadAction::FinePlus, style),
+                    select,
                     back
                 )
+            };
+            (hint, theme::TEXT_DIM)
+        } else {
+            let rst_lbl = if self.can_undo() { "Undo" } else { "Reset all" };
+            let hint = if rst != "Unbound" {
+                format!(
+                    "▲/▼/◄/► Navigate  |  {} Edit  |  {} {}  |  {} Close",
+                    select, rst, rst_lbl, back
+                )
+            } else {
+                format!("▲/▼/◄/► Navigate  |  {} Edit  |  {} Close", select, back)
             };
             (hint, theme::TEXT_DIM)
         }
@@ -2122,6 +2340,12 @@ impl OverlayState {
         let mut out = Vec::new();
         if !self.mouse_enabled {
             return out;
+        }
+        self.ctrl_cursor_anchor = None;
+        if self.editing_slider || self.slider_reset_backup.is_some() {
+            self.editing_slider = false;
+            self.slider_reset_backup = None;
+            self.invalidate();
         }
         if self.editing_val_idx >= 0 {
             out.push(self.commit_inline_edit());
@@ -2220,7 +2444,28 @@ impl OverlayState {
         if self.drag_slider >= 0 {
             return self.set_slider_from_x(self.drag_slider as usize, x);
         }
-        // Ignore stationary/synthetic WM_MOUSEMOVE events so mouse never fights controller nav.
+        // Ignore mouse hover while actively editing a slider via controller.
+        if self.editing_slider {
+            return OverlayAction::None;
+        }
+        // Ignore stationary/synthetic WM_MOUSEMOVE events (including cursor drift right after
+        // resize/controller nav) so the mouse never fights controller selection.
+        if !self.hwnd.is_null() {
+            let mut pt = POINT { x: 0, y: 0 };
+            unsafe {
+                GetCursorPos(&mut pt);
+            }
+            if let Some((ax, ay)) = self.ctrl_cursor_anchor {
+                if (pt.x - ax).abs() + (pt.y - ay).abs() < 8 {
+                    return OverlayAction::None;
+                }
+                self.ctrl_cursor_anchor = None;
+            }
+            if (pt.x, pt.y) == self.last_screen_pos {
+                return OverlayAction::None;
+            }
+            self.last_screen_pos = (pt.x, pt.y);
+        }
         if (x, y) == self.last_mouse_pos {
             return OverlayAction::None;
         }
@@ -2262,10 +2507,14 @@ impl OverlayState {
             if new_focus >= 0 {
                 self.focused_by_mouse = true;
                 if new_focus != self.focus_index {
+                    self.editing_slider = false;
+                    self.slider_reset_backup = None;
                     self.focus_index = new_focus;
                     focus_changed = true;
                 }
             } else if self.focused_by_mouse && self.focus_index >= 0 {
+                self.editing_slider = false;
+                self.slider_reset_backup = None;
                 self.focus_index = -1;
                 self.focused_by_mouse = false;
                 focus_changed = true;
@@ -2282,6 +2531,7 @@ impl OverlayState {
     pub fn on_mouse_leave(&mut self) {
         self.tracking_mouse = false;
         self.last_mouse_pos = (-99999, -99999);
+        self.last_screen_pos = (-99999, -99999);
         if self.drag_slider >= 0 || self.dragging_win {
             return;
         }
@@ -2313,6 +2563,12 @@ impl OverlayState {
         if !self.mouse_enabled {
             return OverlayAction::None;
         }
+        self.ctrl_cursor_anchor = None;
+        if self.editing_slider || self.slider_reset_backup.is_some() {
+            self.editing_slider = false;
+            self.slider_reset_backup = None;
+            self.invalidate();
+        }
         if Self::hit(self.btn_rect(4), x, y) {
             self.reset_position(true);
             return OverlayAction::None;
@@ -2330,9 +2586,6 @@ impl OverlayState {
             && self.set_hdr_nits(crate::core::DEFAULT_HDR_NITS)
         {
             return OverlayAction::HdrNitsChanged(crate::core::DEFAULT_HDR_NITS);
-        }
-        if Self::hit(self.btn_rect(7), x, y) {
-            return self.reset_shape_to_default();
         }
         OverlayAction::None
     }
@@ -2527,8 +2780,9 @@ mod tests {
     #[test]
     fn spatial_nav_and_ab_select() {
         let mut ov = OverlayState::new(1.0);
-        // Starts with nothing selected and no Undo button; header cycles [7, 5, 4].
+        // Starts with nothing selected; header cycles [7, 5, 4].
         assert_eq!(ov.focus_index, -1);
+        assert!(!ov.editing_slider);
         assert!(!ov.can_undo());
         ov.adjust_focused(5.0);
         assert!((ov.settings.left_anti_dz - 0.0).abs() < 0.001);
@@ -2536,43 +2790,92 @@ mod tests {
         assert!(!ov.is_slider_enabled(1));
         assert!(!ov.is_slider_enabled(3));
         assert!(!ov.has_nonzero_settings());
+
+        // 2D grid browsing: Down from idle focuses Left Anti-DZ (0); Left/Right jumps between columns (0 <-> 2).
         ov.move_focus_vertical(1);
         assert_eq!(ov.focus_index, 0);
-        // Disabled Buffer rows (1, 3) are skipped cleanly: 0 -> 2 -> 0
-        ov.move_focus_vertical(1);
+        ov.move_focus_vertical(1); // Left Buffer disabled -> stays on 0
+        assert_eq!(ov.focus_index, 0);
+        ov.move_focus_horizontal(1); // jump Right to Right Anti-DZ (2)
         assert_eq!(ov.focus_index, 2);
-        ov.move_focus_vertical(1);
+        ov.move_focus_horizontal(-1); // jump Left back to Left Anti-DZ (0)
         assert_eq!(ov.focus_index, 0);
+
+        // Up from Left stick (0) lands on leftmost header button (7); Down returns to Left stick (0).
+        ov.move_focus_vertical(-1);
+        assert_eq!(ov.focus_index, 7);
+        ov.move_focus_horizontal(1); // 7 -> 5
+        assert_eq!(ov.focus_index, 5);
+        ov.move_focus_horizontal(1); // 5 -> 4
+        assert_eq!(ov.focus_index, 4);
+        ov.move_focus_vertical(1); // remembered Left col -> 0
+        assert_eq!(ov.focus_index, 0);
+
+        // Up from Right stick (2) lands on rightmost header button (4); Down returns to Right stick (2).
+        ov.move_focus_horizontal(1); // 0 -> 2
+        assert_eq!(ov.focus_index, 2);
         ov.move_focus_vertical(-1);
         assert_eq!(ov.focus_index, 4);
-        ov.move_focus_horizontal(1);
-        assert_eq!(ov.focus_index, 7); // cycles [7, 5, 4] when no HDR & no Reset undo
-        ov.move_focus_horizontal(1);
-        assert_eq!(ov.focus_index, 5);
-        ov.move_focus_horizontal(1);
-        assert_eq!(ov.focus_index, 4);
-        // Raising Right Anti-DZ (2) enables Right Buffer (3); normal edits do NOT show Undo button (8)
-        ov.move_focus_vertical(1); // 0
-        ov.move_focus_vertical(1); // 2
+        ov.move_focus_vertical(1); // remembered Right col -> 2
+        assert_eq!(ov.focus_index, 2);
+
+        // Browsing mode ignores adjust_focused until A / ✕ enters edit mode.
+        ov.adjust_focused(15.0);
+        assert!((ov.settings.right_anti_dz - 0.0).abs() < 0.001);
+        ov.visible = true;
+        ov.press_focused();
+        assert!(ov.editing_slider);
+        assert!(ov.is_editing_slider());
+        // Vertical & horizontal nav are locked while editing.
+        ov.move_focus_vertical(1);
+        ov.move_focus_horizontal(-1);
         assert_eq!(ov.focus_index, 2);
         ov.adjust_focused(15.0);
         assert!(ov.is_slider_enabled(3));
         assert!(ov.has_nonzero_settings());
         assert!(!ov.can_undo());
-        ov.move_focus_vertical(1);
+
+        // Single-bar Reset <-> Undo inside edit mode on Right Buffer (3) leaves Right Anti-DZ intact.
+        ov.press_focused(); // exit edit on 2
+        assert!(!ov.editing_slider);
+        ov.move_focus_vertical(1); // 2 -> 3
         assert_eq!(ov.focus_index, 3);
-        // Direct slider adjustment (no A required!)
+        ov.press_focused(); // enter edit on 3
+        assert!(ov.editing_slider);
         ov.adjust_focused(19.5);
         assert!((ov.settings.right_buffer - 19.5).abs() < 0.001);
         ov.adjust_focused(0.1);
         assert!((ov.settings.right_buffer - 19.6).abs() < 0.001);
         ov.adjust_focused(500.0);
         assert!((ov.settings.right_buffer - 50.0).abs() < 0.001);
-        assert!(!ov.can_undo());
-        // Wrapping Down from enabled Right Buffer goes back to 0
-        ov.move_focus_vertical(1);
+        // Y / △ resets only Right Buffer (3); Right Anti-DZ (2) stays 15.0%.
+        ov.reset_focused(std::ptr::null_mut());
+        assert!((ov.settings.right_buffer - 0.0).abs() < 0.001);
+        assert!((ov.settings.right_anti_dz - 15.0).abs() < 0.001);
+        assert!(ov.can_undo_active_slider());
+        // Pressing Y / △ again restores Right Buffer (3) to 50.0%.
+        ov.reset_focused(std::ptr::null_mut());
+        assert!((ov.settings.right_buffer - 50.0).abs() < 0.001);
+        assert!(!ov.can_undo_active_slider());
+        // Exiting edit mode clears single-bar undo and lets Left jump to Left Anti-DZ (0) since Left Buffer (1) is disabled.
+        ov.press_focused();
+        assert!(!ov.editing_slider);
+        ov.move_focus_horizontal(-1); // 3 -> 0 (Left Buffer disabled)
         assert_eq!(ov.focus_index, 0);
-        // Up into header (4), cycles [7, 5, 4] while no Reset undo exists
+
+        // Editing Anti-DZ (2) then Reset <-> Undo restores BOTH Anti-DZ and its auto-zeroed Buffer.
+        ov.move_focus_horizontal(1); // 0 -> 2
+        ov.press_focused();
+        ov.reset_focused(std::ptr::null_mut());
+        assert!((ov.settings.right_anti_dz - 0.0).abs() < 0.001);
+        assert!((ov.settings.right_buffer - 0.0).abs() < 0.001);
+        assert!(ov.can_undo_active_slider());
+        ov.reset_focused(std::ptr::null_mut());
+        assert!((ov.settings.right_anti_dz - 15.0).abs() < 0.001);
+        assert!((ov.settings.right_buffer - 50.0).abs() < 0.001);
+        ov.exit_slider_edit();
+
+        // Up from Right Anti-DZ (2) into header (4), cycles [4 -> 7 -> 5 -> 4].
         ov.move_focus_vertical(-1);
         assert_eq!(ov.focus_index, 4);
         ov.move_focus_vertical(-1);
@@ -2583,15 +2886,14 @@ mod tests {
         assert_eq!(ov.focus_index, 5);
         ov.move_focus_horizontal(1);
         assert_eq!(ov.focus_index, 4);
-        // Adjust does nothing while on header
+        // Adjust does nothing while on header.
         ov.adjust_focused(-5.0);
         assert!((ov.settings.right_buffer - 50.0).abs() < 0.001);
+
         // Move mode blocks all input including sticks (1); overlay open blocks ALL buttons+triggers (2, sticks live!).
+        ov.visible = false;
         assert_eq!(ov.block_mode(), 0);
         ov.visible = true;
-        assert_eq!(ov.block_mode(), 2);
-        ov.move_focus_vertical(1);
-        assert_eq!(ov.focus_index, 0);
         assert_eq!(ov.block_mode(), 2);
         ov.set_move_mode(true);
         assert!(ov.should_block_game_input());
@@ -2599,32 +2901,35 @@ mod tests {
         ov.set_move_mode(false);
         assert!(!ov.should_block_game_input());
         assert_eq!(ov.block_mode(), 2);
-        // A on brightness button (6) does NOT reset brightness
+
+        // A on brightness button (6) is a no-op when HDR is inactive (ov.hdr is None).
         ov.focus_index = 6;
         ov.hdr_nits = 500.0;
         ov.press_focused();
         assert!((ov.hdr_nits - 500.0).abs() < 0.001);
+
+        // Set Left stick values (12.0, 4.0) while browsing & editing, then test global Reset all <-> Undo.
         ov.focus_index = 0;
-        // Y / △ (reset_focused) toggles Reset all <-> Undo across all 4 sliders regardless of focus.
+        ov.press_focused();
         ov.adjust_focused(12.0);
-        ov.move_focus_vertical(1); // 1 (enabled now)
+        ov.press_focused();
+        ov.move_focus_vertical(1); // 0 -> 1 (enabled now)
         assert_eq!(ov.focus_index, 1);
+        ov.press_focused();
         ov.adjust_focused(4.0);
-        ov.move_focus_vertical(1); // 2
-        assert_eq!(ov.focus_index, 2);
-        ov.reset_focused(std::ptr::null_mut()); // resets ALL 4 sliders!
+        ov.press_focused();
+        // Horizontal jump between enabled Buffers (1 <-> 3) works cleanly!
+        ov.move_focus_horizontal(1);
+        assert_eq!(ov.focus_index, 3);
+        ov.move_focus_horizontal(-1);
+        assert_eq!(ov.focus_index, 1);
+        // Y / △ while browsing resets ALL 4 sliders to 0.0%.
+        ov.reset_focused(std::ptr::null_mut());
         assert!(!ov.has_nonzero_settings());
         assert!((ov.settings.left_anti_dz + ov.settings.left_buffer + ov.settings.right_anti_dz + ov.settings.right_buffer).abs() < 0.001);
         assert!(!ov.is_slider_enabled(1));
         assert!(!ov.is_slider_enabled(3));
         assert!(ov.can_undo());
-        // Header stays [7, 5, 4] even when can_undo() is true (no top-right Undo button 8).
-        ov.move_focus_vertical(-1); // 0
-        ov.move_focus_vertical(-1); // 4
-        ov.move_focus_horizontal(1); // 7
-        assert_eq!(ov.focus_index, 7);
-        ov.move_focus_vertical(1); // 0
-        assert_eq!(ov.focus_index, 0);
         // Pressing Y / △ again restores all 4 values & clears can_undo().
         ov.reset_focused(std::ptr::null_mut());
         assert!(!ov.can_undo());
@@ -2634,15 +2939,19 @@ mod tests {
         assert!((ov.settings.right_buffer - 50.0).abs() < 0.001);
         assert!(ov.is_slider_enabled(1));
         assert!(ov.is_slider_enabled(3));
-        // Making a new slider edit after Reset clears reset_backup so Undo disappears
+
+        // Making a new slider edit after Reset clears reset_backup so Undo disappears.
         ov.reset_all_sliders();
         assert!(ov.can_undo());
         ov.focus_index = 0;
+        ov.press_focused();
         ov.adjust_focused(5.0);
         assert!(!ov.can_undo());
-        // adjust_focused ignores a directly targeted disabled slider
+        ov.exit_slider_edit();
+        // adjust_focused ignores a directly targeted disabled slider even if editing_slider is forced true.
         ov.reset_all_sliders();
         ov.focus_index = 1;
+        ov.editing_slider = true;
         ov.adjust_focused(5.0);
         assert!((ov.settings.left_buffer - 0.0).abs() < 0.001);
     }
@@ -2722,9 +3031,9 @@ mod tests {
             assert!(b5.x + b5.w < b4.x);
             assert!(b4.x + b4.w <= o.width as f32);
         }
-        assert_eq!(OverlayState::sun_fill_pct(50.0), 0);
+        assert_eq!(OverlayState::sun_fill_pct(53.0), 0);
         assert_eq!(OverlayState::sun_fill_pct(203.0), 40);
-        assert_eq!(OverlayState::sun_fill_pct(1000.0), 100);
+        assert_eq!(OverlayState::sun_fill_pct(1003.0), 100);
         assert!(OverlayState::sun_fill_pct(500.0) > OverlayState::sun_fill_pct(203.0));
     }
 
@@ -2752,13 +3061,20 @@ mod tests {
         let a = ov.on_right_click((r5d.x + r5d.w * 0.5) as i32, (r5d.y + r5d.h * 0.5) as i32);
         assert!(matches!(a, OverlayAction::ScaleChanged(s) if (s - 1.00).abs() < 0.001));
 
-        // Clamping + NaN safety + controller A does NOT resize, and Y resets to 100%
+        // Clamping + NaN safety + controller A/✕ (+20% wrap) and X/☐ (-20% wrap), and Y resets to 100%.
         assert!(ov.set_user_scale(99.0, None));
         assert!((ov.user_scale - crate::core::MAX_OVERLAY_SCALE).abs() < 0.001);
         ov.focus_index = 5;
-        let acts = ov.press_focused();
-        assert!(acts.is_empty());
-        assert!((ov.user_scale - crate::core::MAX_OVERLAY_SCALE).abs() < 0.001);
+        let acts = ov.press_focused(); // 160% + 20% wraps -> 60%
+        assert!(matches!(acts.last(), Some(OverlayAction::ScaleChanged(s)) if (*s - 0.60).abs() < 0.001));
+        assert!((ov.user_scale - 0.60).abs() < 0.001);
+        let acts = ov.secondary_press_focused(); // 60% - 20% wraps -> 160%
+        assert!(matches!(acts.last(), Some(OverlayAction::ScaleChanged(s)) if (*s - 1.60).abs() < 0.001));
+        assert!((ov.user_scale - 1.60).abs() < 0.001);
+        let acts = ov.secondary_press_focused(); // 160% - 20% -> 140%
+        assert!(matches!(acts.last(), Some(OverlayAction::ScaleChanged(s)) if (*s - 1.40).abs() < 0.001));
+        let acts = ov.press_focused(); // 140% + 20% -> 160%
+        assert!(matches!(acts.last(), Some(OverlayAction::ScaleChanged(s)) if (*s - 1.60).abs() < 0.001));
         let a = ov.reset_focused(std::ptr::null_mut());
         assert!(matches!(a, OverlayAction::ScaleChanged(s) if (s - 1.0).abs() < 0.001));
         assert!((crate::core::normalize_overlay_scale(f32::NAN) - 1.0).abs() < 0.001);
@@ -2767,31 +3083,76 @@ mod tests {
 
     #[test]
     fn tap_wraps_from_max_to_min_while_hold_clamps() {
-        // HDR nits: intermediate steps clamp to 1000 first; single tap at 1000 wraps to 50; hold clamps.
-        assert!((step_hdr_nits(995.0, 10.0, true) - 1000.0).abs() < 0.01);
-        assert!((step_hdr_nits(1000.0, 10.0, true) - 50.0).abs() < 0.01);
-        assert!((step_hdr_nits(1000.0, 1.0, true) - 50.0).abs() < 0.01);
-        assert!((step_hdr_nits(1000.0, 10.0, false) - 1000.0).abs() < 0.01);
-        assert!((step_hdr_nits(1000.0, 50.0, false) - 1000.0).abs() < 0.01);
-        assert!((step_hdr_nits(50.0, -10.0, true) - 50.0).abs() < 0.01);
+        // HDR nits: intermediate steps clamp first; single taps wrap BOTH ends (1003 <-> 53); hold clamps.
+        assert!((step_hdr_nits(998.0, 10.0, true) - 1003.0).abs() < 0.01);
+        assert!((step_hdr_nits(1003.0, 10.0, true) - 53.0).abs() < 0.01);
+        assert!((step_hdr_nits(1003.0, 50.0, true) - 53.0).abs() < 0.01);
+        assert!((step_hdr_nits(1003.0, 1.0, true) - 53.0).abs() < 0.01);
+        assert!((step_hdr_nits(1003.0, 10.0, false) - 1003.0).abs() < 0.01);
+        assert!((step_hdr_nits(1003.0, 50.0, false) - 1003.0).abs() < 0.01);
+        assert!((step_hdr_nits(53.0, -10.0, true) - 1003.0).abs() < 0.01);
+        assert!((step_hdr_nits(53.0, -50.0, true) - 1003.0).abs() < 0.01);
+        assert!((step_hdr_nits(53.0, -50.0, false) - 53.0).abs() < 0.01);
 
-        // Overlay scale: intermediate steps clamp to 1.50 first; single tap at 1.50 wraps to 0.75; hold clamps.
-        assert!((step_overlay_scale(1.45, 0.10, true) - 1.50).abs() < 0.001);
-        assert!((step_overlay_scale(1.50, 0.10, true) - 0.75).abs() < 0.001);
-        assert!((step_overlay_scale(1.50, 0.05, true) - 0.75).abs() < 0.001);
-        assert!((step_overlay_scale(1.50, 0.10, false) - 1.50).abs() < 0.001);
-        assert!((step_overlay_scale(1.50, 0.05, false) - 1.50).abs() < 0.001);
-        assert!((step_overlay_scale(0.80, -0.10, true) - 0.75).abs() < 0.001);
-        assert!((step_overlay_scale(0.75, -0.05, true) - 1.50).abs() < 0.001);
-        assert!((step_overlay_scale(0.75, -0.10, false) - 0.75).abs() < 0.001);
+        // Full loop from both ends using ±50 nits always passes through default 203 nits.
+        let mut n = crate::core::MIN_HDR_NITS;
+        let mut hit_default_up = false;
+        for _ in 0..25 {
+            n = step_hdr_nits(n, 50.0, true);
+            if (n - crate::core::DEFAULT_HDR_NITS).abs() < 0.01 {
+                hit_default_up = true;
+            }
+        }
+        assert!(hit_default_up, "HDR +50 loop from MIN must pass through 203");
+        let mut n = crate::core::MAX_HDR_NITS;
+        let mut hit_default_down = false;
+        for _ in 0..25 {
+            n = step_hdr_nits(n, -50.0, true);
+            if (n - crate::core::DEFAULT_HDR_NITS).abs() < 0.01 {
+                hit_default_down = true;
+            }
+        }
+        assert!(hit_default_down, "HDR -50 loop from MAX must pass through 203");
+
+        // Overlay scale: intermediate steps clamp first; single taps wrap BOTH ends (1.60 <-> 0.60); hold clamps.
+        assert!((step_overlay_scale(1.55, 0.10, true) - 1.60).abs() < 0.001);
+        assert!((step_overlay_scale(1.60, 0.20, true) - 0.60).abs() < 0.001);
+        assert!((step_overlay_scale(1.60, 0.10, true) - 0.60).abs() < 0.001);
+        assert!((step_overlay_scale(1.60, 0.05, true) - 0.60).abs() < 0.001);
+        assert!((step_overlay_scale(1.60, 0.10, false) - 1.60).abs() < 0.001);
+        assert!((step_overlay_scale(1.60, 0.05, false) - 1.60).abs() < 0.001);
+        assert!((step_overlay_scale(0.65, -0.10, true) - 0.60).abs() < 0.001);
+        assert!((step_overlay_scale(0.60, -0.20, true) - 1.60).abs() < 0.001);
+        assert!((step_overlay_scale(0.60, -0.05, true) - 1.60).abs() < 0.001);
+        assert!((step_overlay_scale(0.60, -0.10, false) - 0.60).abs() < 0.001);
+
+        // Full loop from both ends using ±20% always passes through default 100%.
+        let mut s = crate::core::MIN_OVERLAY_SCALE;
+        let mut hit_scale_up = false;
+        for _ in 0..8 {
+            s = step_overlay_scale(s, 0.20, true);
+            if (s - crate::core::DEFAULT_OVERLAY_SCALE).abs() < 0.001 {
+                hit_scale_up = true;
+            }
+        }
+        assert!(hit_scale_up, "Scale +20% loop from MIN must pass through 100%");
+        let mut s = crate::core::MAX_OVERLAY_SCALE;
+        let mut hit_scale_down = false;
+        for _ in 0..8 {
+            s = step_overlay_scale(s, -0.20, true);
+            if (s - crate::core::DEFAULT_OVERLAY_SCALE).abs() < 0.001 {
+                hit_scale_down = true;
+            }
+        }
+        assert!(hit_scale_down, "Scale -20% loop from MAX must pass through 100%");
 
         // End-to-end on OverlayState for Resize button
         let mut ov = OverlayState::new(1.0);
         ov.set_user_scale(crate::core::MAX_OVERLAY_SCALE, None);
         assert!(matches!(ov.adjust_user_scale(0.10, None, false), OverlayAction::None));
-        assert!((ov.user_scale - 1.50).abs() < 0.001);
+        assert!((ov.user_scale - 1.60).abs() < 0.001);
         let a = ov.adjust_user_scale(0.05, None, true);
-        assert!(matches!(a, OverlayAction::ScaleChanged(s) if (s - 0.75).abs() < 0.001));
+        assert!(matches!(a, OverlayAction::ScaleChanged(s) if (s - 0.60).abs() < 0.001));
         let (mw, mh) = ov.max_hdr_dims();
         assert!(mw >= ov.width && mh >= ov.height);
         ov.set_user_scale(crate::core::MAX_OVERLAY_SCALE, None);
@@ -2809,12 +3170,21 @@ mod tests {
         let mut ov = OverlayState::new(1.0);
         ov.pad_style = PadStyle::PlayStation5;
         ov.focus_index = 0;
-        let (slider_hint, _) = ov.footer_hint(&b);
-        assert!(slider_hint.contains("L1/R1"));
-        assert!(slider_hint.contains("L2/R2"));
-        assert!(slider_hint.contains("△ Reset all"));
-        assert!(!slider_hint.contains("☐"));
-        assert!(slider_hint.contains("○ Close"));
+        let (browse_hint, _) = ov.footer_hint(&b);
+        assert!(browse_hint.contains("Navigate"));
+        assert!(browse_hint.contains("✕ Edit"));
+        assert!(browse_hint.contains("△ Reset all"));
+        assert!(!browse_hint.contains("☐"));
+        assert!(browse_hint.contains("○ Close"));
+
+        ov.editing_slider = true;
+        let (edit_hint, _) = ov.footer_hint(&b);
+        assert!(edit_hint.contains("L1/R1"));
+        assert!(edit_hint.contains("L2/R2"));
+        assert!(edit_hint.contains("△ Reset"));
+        assert!(edit_hint.contains("✕ Done"));
+        assert!(edit_hint.contains("○ Close"));
+        ov.editing_slider = false;
 
         ov.focus_index = 4;
         let (move_btn_hint, _) = ov.footer_hint(&b);
@@ -2849,8 +3219,7 @@ mod tests {
         assert!(matches!(acts.last(), Some(OverlayAction::SettingsChanged(s)) if s.shape == "circle"));
         assert!(!ov.is_axial_shape());
 
-        // Right-click while already circle is a no-op; resets cross or legacy square back to circle.
-        // Empty or unknown shape strings normalize to circle (matches core::normalize_shape).
+        // Right-click on button 7 does NOT reset (no Reset option on Circle / Cross / Square).
         ov.settings.shape = String::new();
         assert!(!ov.is_axial_shape());
         ov.settings.shape = "unknown".to_string();
@@ -2859,27 +3228,27 @@ mod tests {
         assert!(matches!(ov.on_right_click(cx, cy), OverlayAction::None));
         ov.settings.shape = "square".to_string();
         assert!(ov.is_axial_shape());
-        assert!(matches!(
-            ov.on_right_click(cx, cy),
-            OverlayAction::SettingsChanged(s) if s.shape == "circle"
-        ));
+        assert!(matches!(ov.on_right_click(cx, cy), OverlayAction::None));
+        assert!(ov.is_axial_shape());
 
-        // Controller focus on 7: A toggles, Y resets axial -> circle, hints reflect Circle & Cross / Square.
+        // Controller focus on 7: A toggles, Y does nothing, hints never show Reset.
+        ov.settings.shape = "circle".to_string();
         ov.focus_index = 7;
         ov.focused_by_mouse = false;
         let (h_circle_pad, _) = ov.footer_hint(&b);
         assert!(h_circle_pad.contains("Cross / Square"));
+        assert!(!h_circle_pad.contains("Reset"));
         let acts = ov.press_focused();
         assert!(matches!(acts.last(), Some(OverlayAction::SettingsChanged(s)) if s.shape == "cross"));
         let (h_cross_pad, _) = ov.footer_hint(&b);
         assert!(h_cross_pad.contains("Circle"));
-        assert!(h_cross_pad.contains("Reset"));
-        assert!(matches!(
-            ov.reset_focused(std::ptr::null_mut()),
-            OverlayAction::SettingsChanged(s) if s.shape == "circle"
-        ));
+        assert!(!h_cross_pad.contains("Reset"));
+        assert!(matches!(ov.reset_focused(std::ptr::null_mut()), OverlayAction::None));
+        assert!(ov.is_axial_shape());
+        assert!(!ov.footer_layout(&b).iter().any(|it| it.label.contains("Reset")));
 
         // PlayStation glyphs on button 7 hint stay controller-based even when focused_by_mouse == true.
+        ov.settings.shape = "circle".to_string();
         ov.pad_style = PadStyle::PlayStation5;
         let (h_ps, _) = ov.footer_hint(&b);
         assert!(h_ps.contains("✕ Cross / Square"));
@@ -2890,7 +3259,7 @@ mod tests {
         ov.toggle_shape();
         let (h_mouse_axial, _) = ov.footer_hint(&b);
         assert!(h_mouse_axial.contains("✕ Circle"));
-        assert!(h_mouse_axial.contains("△ Reset"));
+        assert!(!h_mouse_axial.contains("Reset"));
         assert!(!h_mouse_axial.contains("Click"));
     }
 
@@ -2900,49 +3269,75 @@ mod tests {
         let mut ov = OverlayState::new(1.0);
         ov.focus_index = 0;
 
-        // Sliders on Xbox use a single compact row of monochrome prompt badges.
+        // Browsing sliders on Xbox uses a 4-item single compact row.
+        let browse = ov.footer_layout(&b);
+        assert_eq!(browse.len(), 4);
+        assert_eq!(browse[0].glyphs, vec![PromptGlyph::DpadAll]);
+        assert_eq!(browse[0].label, "Navigate");
+        assert_eq!(browse[1].glyphs, vec![PromptGlyph::FaceA(PadStyle::Xbox)]);
+        assert_eq!(browse[1].label, "Edit");
+        assert_eq!(browse[2].glyphs, vec![PromptGlyph::FaceY(PadStyle::Xbox)]);
+        assert_eq!(browse[2].label, "Reset all");
+        assert_eq!(browse[3].glyphs, vec![PromptGlyph::FaceB(PadStyle::Xbox)]);
+        assert_eq!(browse[3].label, "Close");
+
+        // Editing sliders on Xbox shows Adjust, ±5%, ±0.1%, Reset, A Done, B Close.
+        ov.editing_slider = true;
         let items = ov.footer_layout(&b);
         assert_eq!(items.len(), 6);
-        assert_eq!(items[0].glyphs, vec![PromptGlyph::DpadVert]);
-        assert_eq!(items[0].label, "Row");
-        assert_eq!(items[1].glyphs, vec![PromptGlyph::DpadHoriz]);
-        assert_eq!(items[1].label, "Adjust");
+        assert_eq!(items[0].glyphs, vec![PromptGlyph::DpadHoriz]);
+        assert_eq!(items[0].label, "Adjust");
         assert_eq!(
-            items[2].glyphs,
+            items[1].glyphs,
             vec![
                 PromptGlyph::BumperLeft(PadStyle::Xbox),
                 PromptGlyph::BumperRight(PadStyle::Xbox)
             ]
         );
-        assert_eq!(items[2].label, "±5%");
+        assert_eq!(items[1].label, "±5%");
         assert_eq!(
-            items[3].glyphs,
+            items[2].glyphs,
             vec![
                 PromptGlyph::TriggerLeft(PadStyle::Xbox),
                 PromptGlyph::TriggerRight(PadStyle::Xbox)
             ]
         );
-        assert_eq!(items[3].label, "±0.1%");
-        assert_eq!(items[4].glyphs, vec![PromptGlyph::FaceY(PadStyle::Xbox)]);
-        assert_eq!(items[4].label, "Reset all");
+        assert_eq!(items[2].label, "±0.1%");
+        assert_eq!(items[3].glyphs, vec![PromptGlyph::FaceY(PadStyle::Xbox)]);
+        assert_eq!(items[3].label, "Reset");
+        assert_eq!(items[4].glyphs, vec![PromptGlyph::FaceA(PadStyle::Xbox)]);
+        assert_eq!(items[4].label, "Done");
         assert_eq!(items[5].glyphs, vec![PromptGlyph::FaceB(PadStyle::Xbox)]);
         assert_eq!(items[5].label, "Close");
 
-        // PlayStation 5 switches every badge style automatically.
+        // PlayStation 5 switches every badge style automatically in edit mode.
         ov.pad_style = PadStyle::PlayStation5;
         let ps = ov.footer_layout(&b);
-        assert_eq!(ps[2].glyphs, vec![PromptGlyph::BumperLeft(PadStyle::PlayStation5), PromptGlyph::BumperRight(PadStyle::PlayStation5)]);
-        assert_eq!(ps[3].glyphs, vec![PromptGlyph::TriggerLeft(PadStyle::PlayStation5), PromptGlyph::TriggerRight(PadStyle::PlayStation5)]);
-        assert_eq!(ps[4].glyphs, vec![PromptGlyph::FaceY(PadStyle::PlayStation5)]);
+        assert_eq!(ps.len(), 6);
+        assert_eq!(ps[1].glyphs, vec![PromptGlyph::BumperLeft(PadStyle::PlayStation5), PromptGlyph::BumperRight(PadStyle::PlayStation5)]);
+        assert_eq!(ps[2].glyphs, vec![PromptGlyph::TriggerLeft(PadStyle::PlayStation5), PromptGlyph::TriggerRight(PadStyle::PlayStation5)]);
+        assert_eq!(ps[3].glyphs, vec![PromptGlyph::FaceY(PadStyle::PlayStation5)]);
+        assert_eq!(ps[4].glyphs, vec![PromptGlyph::FaceA(PadStyle::PlayStation5)]);
+        assert_eq!(ps[4].label, "Done");
         assert_eq!(ps[5].glyphs, vec![PromptGlyph::FaceB(PadStyle::PlayStation5)]);
+        assert_eq!(ps[5].label, "Close");
 
-        // When can_undo() is true, Reset all flips to Undo on sliders and appears on idle.
+        // Single-bar Reset flips to Undo while editing; exiting restores browsing footer.
         ov.settings.left_anti_dz = 20.0;
+        ov.reset_single_slider(0);
+        assert!(ov.can_undo_active_slider());
+        let ps_s_undo = ov.footer_layout(&b);
+        assert_eq!(ps_s_undo[3].label, "Undo");
+        ov.reset_single_slider(0);
+        assert!((ov.settings.left_anti_dz - 20.0).abs() < 0.001);
+        ov.editing_slider = false;
+
+        // When can_undo() is true while browsing, Reset all flips to Undo on sliders and appears on idle.
         ov.reset_all_sliders();
         assert!(ov.can_undo());
         let ps_undo = ov.footer_layout(&b);
-        assert_eq!(ps_undo[4].glyphs, vec![PromptGlyph::FaceY(PadStyle::PlayStation5)]);
-        assert_eq!(ps_undo[4].label, "Undo");
+        assert_eq!(ps_undo[2].glyphs, vec![PromptGlyph::FaceY(PadStyle::PlayStation5)]);
+        assert_eq!(ps_undo[2].label, "Undo");
         let (ps_undo_hint, _) = ov.footer_hint(&b);
         assert!(ps_undo_hint.contains("△ Undo"));
         ov.focus_index = -1;
@@ -2990,16 +3385,98 @@ mod tests {
         b.reset = 0;
         b.set_key(PadAction::Reset, 0x08); // Backspace
         let kb = ov.footer_layout(&b);
-        assert_eq!(kb[4].glyphs, vec![PromptGlyph::Pill("Backspace".to_string())]);
+        assert_eq!(kb[2].glyphs, vec![PromptGlyph::Pill("Backspace".to_string())]);
         b.set_key(PadAction::Reset, 0);
         let ub = ov.footer_layout(&b);
-        assert_eq!(ub.len(), 5);
-        assert_eq!(ub[4].label, "Close");
+        assert_eq!(ub.len(), 3);
+        assert_eq!(ub[2].label, "Close");
+
+        // Resize (5) and HDR (6) include X/A quick-step badges on both Xbox and PS5; Shape (7) has no Reset.
+        ov.pad_style = PadStyle::Xbox;
+        ov.focus_index = 5;
+        let rz_x = ov.footer_layout(&b);
+        assert!(rz_x.iter().any(|it| it.label == "±20%" && it.glyphs == vec![PromptGlyph::FaceX(PadStyle::Xbox), PromptGlyph::FaceA(PadStyle::Xbox)]));
+        ov.focus_index = 6;
+        let hdr_x = ov.footer_layout(&b);
+        assert!(hdr_x.iter().any(|it| it.label == "±50" && it.glyphs == vec![PromptGlyph::FaceX(PadStyle::Xbox), PromptGlyph::FaceA(PadStyle::Xbox)]));
+        ov.pad_style = PadStyle::PlayStation5;
+        ov.focus_index = 5;
+        let rz_ps = ov.footer_layout(&b);
+        assert!(rz_ps.iter().any(|it| it.label == "±20%" && it.glyphs == vec![PromptGlyph::FaceX(PadStyle::PlayStation5), PromptGlyph::FaceA(PadStyle::PlayStation5)]));
+        ov.focus_index = 6;
+        let hdr_ps = ov.footer_layout(&b);
+        assert!(hdr_ps.iter().any(|it| it.label == "±50" && it.glyphs == vec![PromptGlyph::FaceX(PadStyle::PlayStation5), PromptGlyph::FaceA(PadStyle::PlayStation5)]));
+        ov.focus_index = 7;
+        ov.settings.shape = "cross".to_string();
+        assert!(!ov.footer_layout(&b).iter().any(|it| it.label.contains("Reset")));
+
+        // Mouse hover does NOT steal focus while actively editing a slider via controller.
+        ov.focus_index = 0;
+        ov.editing_slider = true;
+        let r5 = ov.btn_rect(5);
+        ov.on_mouse_move((r5.x + r5.w * 0.5) as i32, (r5.y + r5.h * 0.5) as i32);
+        assert_eq!(ov.focus_index, 0);
+        assert!(ov.editing_slider);
+        // Clicking header button or empty area clears editing_slider so mouse regains control.
+        ov.on_mouse_down(5, 100);
+        assert!(!ov.editing_slider);
+        ov.on_mouse_move((r5.x + r5.w * 0.5) as i32, (r5.y + r5.h * 0.5) as i32);
+        assert_eq!(ov.focus_index, 5);
+        ov.editing_slider = true;
+        ov.on_right_click(5, 100);
+        assert!(!ov.editing_slider);
+
+        // When any action (e.g. jump_minus) is bound to BTN_X, Resize/HDR footer drops FaceX and shows +20% / +50.
+        let mut bx = ControllerBindings::default();
+        bx.jump_minus = crate::bindings::pad_mask::BTN_X;
+        ov.pad_style = PadStyle::Xbox;
+        ov.focus_index = 5;
+        let rz_bx = ov.footer_layout(&bx);
+        assert!(rz_bx.iter().any(|it| it.label == "+20%" && it.glyphs == vec![PromptGlyph::FaceA(PadStyle::Xbox)]));
+        let (rz_bx_hint, _) = ov.footer_hint(&bx);
+        assert!(rz_bx_hint.contains("A +20%") && !rz_bx_hint.contains("±20%"));
+        ov.focus_index = 6;
+        let hdr_bx = ov.footer_layout(&bx);
+        assert!(hdr_bx.iter().any(|it| it.label == "+50" && it.glyphs == vec![PromptGlyph::FaceA(PadStyle::Xbox)]));
+        let (hdr_bx_hint, _) = ov.footer_hint(&bx);
+        assert!(hdr_bx_hint.contains("A +50") && !hdr_bx_hint.contains("±50"));
 
         // All active focus states produce valid non-empty single-row layouts.
         for idx in [-1, 4, 5, 6, 7] {
             ov.focus_index = idx;
             assert!(!ov.footer_layout(&b).is_empty());
+        }
+    }
+
+    #[test]
+    fn resize_keeps_bottom_edge_aligned_for_default_and_custom_pos() {
+        for saved in [false, true] {
+            let mut ov = OverlayState::new(1.0);
+            ov.has_saved_pos = saved;
+            ov.target_x = 400;
+            ov.target_y = 400;
+            let expected_bottom = ov.target_y + ov.height;
+
+            assert!(ov.set_user_scale(1.60, None));
+            assert_eq!(
+                ov.target_y + ov.height,
+                expected_bottom,
+                "growing to 160% with has_saved_pos={saved} must preserve bottom edge"
+            );
+
+            assert!(ov.set_user_scale(0.60, None));
+            assert_eq!(
+                ov.target_y + ov.height,
+                expected_bottom,
+                "shrinking to 60% with has_saved_pos={saved} must preserve bottom edge"
+            );
+
+            assert!(ov.set_user_scale(1.00, None));
+            assert_eq!(
+                ov.target_y + ov.height,
+                expected_bottom,
+                "returning to 100% with has_saved_pos={saved} must preserve bottom edge"
+            );
         }
     }
 }

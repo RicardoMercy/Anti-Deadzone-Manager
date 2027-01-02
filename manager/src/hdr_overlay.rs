@@ -4,7 +4,7 @@
 //!   - Uses `D3D_DRIVER_TYPE_WARP` + `D3D11_CREATE_DEVICE_SINGLETHREADED` (~2.4 MB private RAM,
 //!     0 extra threads, 0 VRAM), falling back to Hardware D3D11 only if WARP is unavailable.
 //!   - GDI+ renders the crisp offscreen 32-bit BGRA DIB; each paint converts BGRA8 -> linear RGBA16F
-//!     via a 256-entry 2.2-gamma LUT scaled to the user's chosen brightness (`50..=1000 nits`,
+//!     via a 256-entry 2.2-gamma LUT scaled to the user's chosen brightness (`53..=1003 nits`,
 //!     default `203 nits` BT.2408 paper white).
 //!   - Alpha is always written as 1.0f16 (`0x3C00`) so GDI+ ClearType alpha quirks never erase text.
 //!   - When the overlay is closed (`SW_HIDE`), zero CPU/GPU work runs (0% game FPS/1% low impact).

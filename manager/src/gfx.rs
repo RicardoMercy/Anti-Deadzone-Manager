@@ -101,7 +101,6 @@ pub enum IconKind {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PromptGlyph {
-    DpadVert,
     DpadHoriz,
     DpadDown,
     DpadAll,
@@ -1307,8 +1306,7 @@ impl Canvas {
 
     pub fn measure_prompt_glyph(&self, g: &PromptGlyph, scale: f32, text_pt: f32) -> f32 {
         match g {
-            PromptGlyph::DpadVert
-            | PromptGlyph::DpadHoriz
+            PromptGlyph::DpadHoriz
             | PromptGlyph::DpadDown
             | PromptGlyph::DpadAll => (17.0 * scale).round(),
             PromptGlyph::FaceA(_)
@@ -1333,8 +1331,7 @@ impl Canvas {
         let fg = theme::PRIMARY_BTN_FG;
 
         match g {
-            PromptGlyph::DpadVert
-            | PromptGlyph::DpadHoriz
+            PromptGlyph::DpadHoriz
             | PromptGlyph::DpadDown
             | PromptGlyph::DpadAll => {
                 let sz = w;
@@ -1357,7 +1354,6 @@ impl Canvas {
                 );
 
                 let (up, dn, lt, rt) = match g {
-                    PromptGlyph::DpadVert => (true, true, false, false),
                     PromptGlyph::DpadHoriz => (false, false, true, true),
                     PromptGlyph::DpadDown => (false, true, false, false),
                     PromptGlyph::DpadAll => (true, true, true, true),

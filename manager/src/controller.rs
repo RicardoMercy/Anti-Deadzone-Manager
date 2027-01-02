@@ -35,6 +35,7 @@ pub enum ControllerEvent {
     MoveOverlayBy(i32, i32),
     MoveOverlayEnded,
     SelectPressed,
+    SecondaryPressed,
     CloseOverlay,
     ExitMoveMode,
     TabSwitch(i32, bool),  // Fine: LT/RT on header buttons; (delta, is_repeat)
@@ -71,6 +72,7 @@ pub struct ControllerNav {
     hdr_jump_last: Instant,
     last_down_tap: Option<Instant>,
     was_moving_overlay: bool,
+    secondary_down: bool,
     pub is_capturing: bool,
     pub is_on_slider: bool,
     pub is_on_hdr_btn: bool,
@@ -171,6 +173,7 @@ impl ControllerNav {
             hdr_jump_last: now,
             last_down_tap: None,
             was_moving_overlay: false,
+            secondary_down: false,
             is_capturing: false,
             is_on_slider: false,
             is_on_hdr_btn: false,
@@ -335,6 +338,7 @@ impl ControllerNav {
         // Keyboard chords must still work when the pad is absent or reconnecting.
         if state.is_none() {
             self.last_down_tap = None;
+            self.secondary_down = false;
         }
         let state = state.unwrap_or_default();
         let mut mask = state.gamepad.buttons as u32;
@@ -353,6 +357,7 @@ impl ControllerNav {
             self.row_hold_dir = 0;
             self.hdr_fine_dir = 0;
             self.hdr_jump_dir = 0;
+            self.secondary_down = (mask & pad_mask::BTN_X) != 0;
             return events;
         }
 
@@ -451,6 +456,7 @@ impl ControllerNav {
             self.row_hold_dir = 0;
             self.hdr_fine_dir = 0;
             self.hdr_jump_dir = 0;
+            self.secondary_down = (mask & pad_mask::BTN_X) != 0;
             return events;
         }
 
@@ -550,6 +556,7 @@ impl ControllerNav {
                 events.push(ControllerEvent::ExitMoveMode);
             }
             self.prev_mask = mask;
+            self.secondary_down = (mask & pad_mask::BTN_X) != 0;
             return events;
         }
         if self.was_moving_overlay {
@@ -557,35 +564,40 @@ impl ControllerNav {
             events.push(ControllerEvent::MoveOverlayEnded);
         }
 
-        // Always allow D-Pad Up/Down to switch rows (tap or hold continuously) and B to close the overlay.
-        let up_req = bindings.get(PadAction::RowUp);
-        let down_req = bindings.get(PadAction::RowDown);
-        let up_held = ((up_req != 0 && (mask & up_req) == up_req) && !is_suppressed(PadAction::RowUp))
-            || key_chord_held(PadAction::RowUp);
-        let down_held = ((down_req != 0 && (mask & down_req) == down_req) && !is_suppressed(PadAction::RowDown))
-            || key_chord_held(PadAction::RowDown);
-        let row_dir = if down_held {
-            1
-        } else if up_held {
-            -1
-        } else {
-            0
-        };
-        if row_dir == 0 {
+        // Allow D-Pad Up/Down to switch rows only outside slider edit mode (prevents accidental
+        // diagonal row slips while tuning a slider).
+        if self.is_on_slider {
             self.row_hold_dir = 0;
-        } else if row_dir != self.row_hold_dir {
-            let now = Instant::now();
-            self.row_hold_dir = row_dir;
-            self.row_hold_start = now;
-            self.row_last_repeat = now;
-            events.push(ControllerEvent::MoveRow(row_dir));
         } else {
-            let now = Instant::now();
-            if now.duration_since(self.row_hold_start).as_millis() >= 360
-                && now.duration_since(self.row_last_repeat).as_millis() >= 75
-            {
+            let up_req = bindings.get(PadAction::RowUp);
+            let down_req = bindings.get(PadAction::RowDown);
+            let up_held = ((up_req != 0 && (mask & up_req) == up_req) && !is_suppressed(PadAction::RowUp))
+                || key_chord_held(PadAction::RowUp);
+            let down_held = ((down_req != 0 && (mask & down_req) == down_req) && !is_suppressed(PadAction::RowDown))
+                || key_chord_held(PadAction::RowDown);
+            let row_dir = if down_held {
+                1
+            } else if up_held {
+                -1
+            } else {
+                0
+            };
+            if row_dir == 0 {
+                self.row_hold_dir = 0;
+            } else if row_dir != self.row_hold_dir {
+                let now = Instant::now();
+                self.row_hold_dir = row_dir;
+                self.row_hold_start = now;
                 self.row_last_repeat = now;
                 events.push(ControllerEvent::MoveRow(row_dir));
+            } else {
+                let now = Instant::now();
+                if now.duration_since(self.row_hold_start).as_millis() >= 360
+                    && now.duration_since(self.row_last_repeat).as_millis() >= 75
+                {
+                    self.row_last_repeat = now;
+                    events.push(ControllerEvent::MoveRow(row_dir));
+                }
             }
         }
         if (chord_just_pressed(&mut self.active_chords, PadAction::CloseOverlay, mask)
@@ -696,7 +708,15 @@ impl ControllerNav {
                         events.push(ControllerEvent::JumpSwitch(jump_dir * step, true));
                     }
                 }
+                let x_now = bindings.secondary_x_available()
+                    && (active_long_mask & pad_mask::BTN_X) == 0
+                    && (mask & pad_mask::BTN_X) != 0;
+                if x_now && !self.secondary_down {
+                    events.push(ControllerEvent::SecondaryPressed);
+                }
+                self.secondary_down = x_now;
             } else {
+                self.secondary_down = (mask & pad_mask::BTN_X) != 0;
                 self.hdr_fine_dir = 0;
                 self.hdr_jump_dir = 0;
                 let jm = (chord_just_pressed(&mut self.active_chords, PadAction::JumpMinus, mask)
@@ -745,6 +765,7 @@ impl ControllerNav {
         }
         self.hdr_fine_dir = 0;
         self.hdr_jump_dir = 0;
+        self.secondary_down = (mask & pad_mask::BTN_X) != 0;
 
         // Direct Slider Mode (no A needed): D-Pad Left/Right, LB/RB (±0.1%), LT/RT (±5%).
         let left_req = bindings.get(PadAction::SliderLeft);
@@ -808,6 +829,13 @@ impl ControllerNav {
             || key_just_pressed(&mut self.active_keys, PadAction::JumpPlus)
         {
             events.push(ControllerEvent::AdjustSlider(5.0));
+        }
+        // Pressing A / ✕ while editing a slider exits back to 2D browsing mode.
+        if (chord_just_pressed(&mut self.active_chords, PadAction::SelectButton, mask)
+            && !is_suppressed(PadAction::SelectButton))
+            || key_just_pressed(&mut self.active_keys, PadAction::SelectButton)
+        {
+            events.push(ControllerEvent::SelectPressed);
         }
 
         self.prev_mask = mask;
@@ -887,6 +915,45 @@ mod tests {
             |_| false,
         );
         assert!(matches!(evs.as_slice(), [ControllerEvent::ToggleOverlay]));
+        nav.poll_input(&bindings, true, pad_with(0), |_| false);
+
+        // In slider edit mode, D-Pad Up/Down does NOT emit MoveRow, and A / ✕ emits SelectPressed.
+        bindings.toggle_overlay = 0;
+        nav.is_on_slider = true;
+        assert!(nav.poll_input(&bindings, true, pad_with(pad_mask::DPAD_DOWN as u16), |_| false).is_empty());
+        nav.poll_input(&bindings, true, pad_with(0), |_| false);
+        assert!(matches!(
+            nav.poll_input(&bindings, true, pad_with(pad_mask::BTN_A as u16), |_| false).as_slice(),
+            [ControllerEvent::SelectPressed]
+        ));
+        nav.poll_input(&bindings, true, pad_with(0), |_| false);
+
+        // SecondaryPressed (X / ☐) fires once on HDR/Resize buttons only, with no ghost step on entry.
+        nav.is_on_slider = false;
+        nav.is_on_resize_btn = false;
+        nav.is_on_hdr_btn = false;
+        assert!(nav.poll_input(&bindings, true, pad_with(pad_mask::BTN_X as u16), |_| false).is_empty());
+        nav.is_on_resize_btn = true; // enter while holding X -> no ghost event
+        assert!(nav.poll_input(&bindings, true, pad_with(pad_mask::BTN_X as u16), |_| false).is_empty());
+        assert!(nav.poll_input(&bindings, true, pad_with(0), |_| false).is_empty());
+        assert!(matches!(
+            nav.poll_input(&bindings, true, pad_with(pad_mask::BTN_X as u16), |_| false).as_slice(),
+            [ControllerEvent::SecondaryPressed]
+        ));
+        assert!(nav.poll_input(&bindings, true, pad_with(pad_mask::BTN_X as u16), |_| false).is_empty());
+        nav.poll_input(&bindings, true, pad_with(0), |_| false);
+        nav.is_on_resize_btn = false;
+        nav.is_on_hdr_btn = true;
+        assert!(matches!(
+            nav.poll_input(&bindings, true, pad_with(pad_mask::BTN_X as u16), |_| false).as_slice(),
+            [ControllerEvent::SecondaryPressed]
+        ));
+        nav.poll_input(&bindings, true, pad_with(0), |_| false);
+        // Any action bound to BTN_X disables SecondaryPressed on HDR/Resize buttons.
+        bindings.jump_minus = pad_mask::BTN_X;
+        assert!(!nav.poll_input(&bindings, true, pad_with(pad_mask::BTN_X as u16), |_| false)
+            .iter()
+            .any(|e| matches!(e, ControllerEvent::SecondaryPressed)));
     }
 
     #[test]

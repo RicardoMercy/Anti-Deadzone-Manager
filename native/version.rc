@@ -1,8 +1,8 @@
 #include <winver.h>
 
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION     1,1,4,0
-PRODUCTVERSION  1,1,4,0
+FILEVERSION     1,1,5,0
+PRODUCTVERSION  1,1,5,0
 FILEFLAGSMASK   VS_FFI_FILEFLAGSMASK
 FILEFLAGS       0
 FILEOS          VOS_NT_WINDOWS32
@@ -15,11 +15,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName",      "AntiDeadzone\0"
             VALUE "FileDescription",  "Anti-Deadzone Controller Proxy (XInput / WGI / PlayStation HID / DirectInput 8)\0"
-            VALUE "FileVersion",      "1.1.4.0\0"
+            VALUE "FileVersion",      "1.1.5.0\0"
             VALUE "InternalName",     "AntiDeadzone\0"
             VALUE "OriginalFilename", "AntiDeadzone.dll\0"
             VALUE "ProductName",      "AntiDeadzone\0"
-            VALUE "ProductVersion",   "1.1.4.0\0"
+            VALUE "ProductVersion",   "1.1.5.0\0"
         END
     END
     BLOCK "VarFileInfo"

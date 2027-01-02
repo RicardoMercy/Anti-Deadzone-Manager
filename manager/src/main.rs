@@ -1838,7 +1838,7 @@ impl AppState {
                 }
             }
         }
-        self.controller.is_on_slider = (0..4).contains(&self.overlay.focus_index);
+        self.controller.is_on_slider = self.overlay.is_editing_slider();
         self.sync_block_flag();
         if self.overlay.anim_active {
             let (opening, gen, _tx, target_y, slide_px) = self.overlay.anim_params();
@@ -2361,7 +2361,7 @@ impl AppState {
                 self.overlay.user_scale * 100.0
             ),
         );
-        self.controller.is_on_slider = (0..4).contains(&self.overlay.focus_index);
+        self.controller.is_on_slider = self.overlay.is_editing_slider();
     }
 
     fn paint_main(&self, target_dc: HDC) -> bool {
@@ -5741,8 +5741,7 @@ unsafe extern "system" fn main_wnd_proc(
                         let on_mapping = main_focused && app.active_page == ActivePage::Mapping;
                         let on_hidden = main_focused && app.active_page == ActivePage::HiddenRhi;
                         let on_games = main_focused && app.active_page == ActivePage::Games;
-                        app.controller.is_on_slider =
-                            app.overlay.visible && (0..4).contains(&app.overlay.focus_index);
+                        app.controller.is_on_slider = app.overlay.is_editing_slider();
                         app.controller.is_on_hdr_btn =
                             app.overlay.visible && app.overlay.focus_index == 6;
                         app.controller.is_on_resize_btn =
@@ -5792,7 +5791,7 @@ unsafe extern "system" fn main_wnd_proc(
                                 ControllerEvent::MoveRow(d) => {
                                     if app.overlay.visible {
                                         app.overlay.move_focus_vertical(d);
-                                        app.controller.is_on_slider = (0..4).contains(&app.overlay.focus_index);
+                                        app.controller.is_on_slider = app.overlay.is_editing_slider();
                                         app.sync_block_flag();
                                     } else if on_settings {
                                         let v = app.settings_view();
@@ -5829,7 +5828,7 @@ unsafe extern "system" fn main_wnd_proc(
                                 ControllerEvent::MoveCol(d) => {
                                     if app.overlay.visible {
                                         app.overlay.move_focus_horizontal(d);
-                                        app.controller.is_on_slider = (0..4).contains(&app.overlay.focus_index);
+                                        app.controller.is_on_slider = app.overlay.is_editing_slider();
                                         app.sync_block_flag();
                                     } else if on_settings {
                                         if app.settings.move_focus_horizontal() {
@@ -5939,6 +5938,12 @@ unsafe extern "system" fn main_wnd_proc(
                                 ControllerEvent::MoveOverlayEnded => {
                                     if app.overlay.visible {
                                         app.overlay.save_position();
+                                    }
+                                }
+                                ControllerEvent::SecondaryPressed => {
+                                    if app.overlay.visible {
+                                        let acts = app.overlay.secondary_press_focused();
+                                        app.handle_overlay_actions(acts);
                                     }
                                 }
                                 ControllerEvent::SelectPressed => {
@@ -6453,7 +6458,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                             app.overlay.tracking_mouse = true;
                         }
                         let act = app.overlay.on_mouse_move(x, y);
-                        app.controller.is_on_slider = (0..4).contains(&app.overlay.focus_index);
+                        app.controller.is_on_slider = app.overlay.is_editing_slider();
                         if !matches!(act, OverlayAction::None) {
                             app.handle_overlay_actions(vec![act]);
                         }
@@ -6467,7 +6472,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                 if let Ok(mut opt) = cell.try_borrow_mut() {
                     if let Some(app) = opt.as_mut() {
                         app.overlay.on_mouse_leave();
-                        app.controller.is_on_slider = (0..4).contains(&app.overlay.focus_index);
+                        app.controller.is_on_slider = app.overlay.is_editing_slider();
                     }
                 }
             });

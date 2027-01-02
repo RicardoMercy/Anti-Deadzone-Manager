@@ -640,11 +640,11 @@ pub fn rhi_data_dir() -> PathBuf {
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const DEFAULT_HDR_NITS: f32 = 203.0;
-pub const MIN_HDR_NITS: f32 = 50.0;
-pub const MAX_HDR_NITS: f32 = 1000.0;
+pub const MIN_HDR_NITS: f32 = 53.0;
+pub const MAX_HDR_NITS: f32 = 1003.0;
 pub const DEFAULT_OVERLAY_SCALE: f32 = 1.0;
-pub const MIN_OVERLAY_SCALE: f32 = 0.75;
-pub const MAX_OVERLAY_SCALE: f32 = 1.50;
+pub const MIN_OVERLAY_SCALE: f32 = 0.60;
+pub const MAX_OVERLAY_SCALE: f32 = 1.60;
 
 #[derive(Debug, Default, Serialize, Deserialize, PartialEq)]
 struct AppSettings {

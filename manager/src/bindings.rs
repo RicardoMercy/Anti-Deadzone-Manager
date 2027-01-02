@@ -370,6 +370,10 @@ impl ControllerBindings {
         out
     }
 
+    pub fn secondary_x_available(&self) -> bool {
+        !PadAction::ALL.iter().any(|&a| self.get(a) == pad_mask::BTN_X)
+    }
+
     pub fn rebuild_chord_cache(&mut self) {
         let mut cache = [SmallChord::default(); 12];
         if !self.key_chords.is_empty() || !self.key_binds.is_empty() {
