@@ -40,7 +40,6 @@ pub enum ControllerEvent {
     TabSwitch(i32, bool),  // Fine: LT/RT on header buttons; (delta, is_repeat)
     JumpSwitch(i32, bool), // Jump: LB/RB on header buttons / main & mapping focus; (delta, is_repeat)
     ResetPressed,
-    ResetPositionPressed,
 }
 
 pub struct ControllerNav {
@@ -466,8 +465,7 @@ impl ControllerNav {
             PadAction::JumpPlus,
             PadAction::SelectButton,
             PadAction::CloseOverlay,
-            PadAction::ResetSlider,
-            PadAction::ResetPosition,
+            PadAction::Reset,
         ];
 
         let mut active_long_mask = 0u32;
@@ -536,11 +534,11 @@ impl ControllerNav {
                 self.was_moving_overlay = false;
                 events.push(ControllerEvent::MoveOverlayEnded);
             }
-            if (chord_just_pressed(&mut self.active_chords, PadAction::ResetPosition, mask)
-                && !is_suppressed(PadAction::ResetPosition))
-                || key_just_pressed(&mut self.active_keys, PadAction::ResetPosition)
+            if (chord_just_pressed(&mut self.active_chords, PadAction::Reset, mask)
+                && !is_suppressed(PadAction::Reset))
+                || key_just_pressed(&mut self.active_keys, PadAction::Reset)
             {
-                events.push(ControllerEvent::ResetPositionPressed);
+                events.push(ControllerEvent::ResetPressed);
             }
             if (chord_just_pressed(&mut self.active_chords, PadAction::SelectButton, mask)
                 && !is_suppressed(PadAction::SelectButton))
@@ -596,17 +594,11 @@ impl ControllerNav {
         {
             events.push(ControllerEvent::CloseOverlay);
         }
-        if (chord_just_pressed(&mut self.active_chords, PadAction::ResetSlider, mask)
-            && !is_suppressed(PadAction::ResetSlider))
-            || key_just_pressed(&mut self.active_keys, PadAction::ResetSlider)
+        if (chord_just_pressed(&mut self.active_chords, PadAction::Reset, mask)
+            && !is_suppressed(PadAction::Reset))
+            || key_just_pressed(&mut self.active_keys, PadAction::Reset)
         {
             events.push(ControllerEvent::ResetPressed);
-        }
-        if (chord_just_pressed(&mut self.active_chords, PadAction::ResetPosition, mask)
-            && !is_suppressed(PadAction::ResetPosition))
-            || key_just_pressed(&mut self.active_keys, PadAction::ResetPosition)
-        {
-            events.push(ControllerEvent::ResetPositionPressed);
         }
 
         // On header buttons / main window (is_on_slider == false): Left/Right selects buttons, LB/RB/LT/RT switch or adjust, A presses.
@@ -855,48 +847,43 @@ mod tests {
         nav.is_on_slider = true;
 
         // Closed overlay -> no ResetPressed
-        assert!(nav.poll_input(&bindings, false, pad_with(pad_mask::BTN_X as u16), |_| false).is_empty());
+        assert!(nav.poll_input(&bindings, false, pad_with(pad_mask::BTN_Y as u16), |_| false).is_empty());
         assert!(nav.poll_input(&bindings, false, pad_with(0), |_| false).is_empty());
 
-        // Open overlay on slider -> fires once on press, not on hold, fires again after release
+        // Open overlay on slider -> Y fires once on press, not on hold, fires again after release
         assert!(matches!(
-            nav.poll_input(&bindings, true, pad_with(pad_mask::BTN_X as u16), |_| false).as_slice(),
+            nav.poll_input(&bindings, true, pad_with(pad_mask::BTN_Y as u16), |_| false).as_slice(),
             [ControllerEvent::ResetPressed]
         ));
-        assert!(nav.poll_input(&bindings, true, pad_with(pad_mask::BTN_X as u16), |_| false).is_empty());
+        assert!(nav.poll_input(&bindings, true, pad_with(pad_mask::BTN_Y as u16), |_| false).is_empty());
         assert!(nav.poll_input(&bindings, true, pad_with(0), |_| false).is_empty());
         assert!(matches!(
-            nav.poll_input(&bindings, true, pad_with(pad_mask::BTN_X as u16), |_| false).as_slice(),
+            nav.poll_input(&bindings, true, pad_with(pad_mask::BTN_Y as u16), |_| false).as_slice(),
             [ControllerEvent::ResetPressed]
         ));
         nav.poll_input(&bindings, true, pad_with(0), |_| false);
 
-        // Move mode -> ResetSlider suppressed, ResetPosition (Y) still works
+        // X is no longer bound to reset on sliders or in move mode.
+        assert!(nav.poll_input(&bindings, true, pad_with(pad_mask::BTN_X as u16), |_| false).is_empty());
+        nav.poll_input(&bindings, true, pad_with(0), |_| false);
+
+        // Move mode -> Y still fires ResetPressed; X stays ignored
         nav.is_move_mode = true;
         assert!(nav.poll_input(&bindings, true, pad_with(pad_mask::BTN_X as u16), |_| false).is_empty());
         nav.poll_input(&bindings, true, pad_with(0), |_| false);
         assert!(matches!(
             nav.poll_input(&bindings, true, pad_with(pad_mask::BTN_Y as u16), |_| false).as_slice(),
-            [ControllerEvent::ResetPositionPressed]
+            [ControllerEvent::ResetPressed]
         ));
         nav.poll_input(&bindings, true, pad_with(0), |_| false);
         nav.is_move_mode = false;
 
-        // Normal overlay open -> Y fires ResetPositionPressed; closed -> ignored
-        assert!(matches!(
-            nav.poll_input(&bindings, true, pad_with(pad_mask::BTN_Y as u16), |_| false).as_slice(),
-            [ControllerEvent::ResetPositionPressed]
-        ));
-        nav.poll_input(&bindings, true, pad_with(0), |_| false);
-        assert!(nav.poll_input(&bindings, false, pad_with(pad_mask::BTN_Y as u16), |_| false).is_empty());
-        nav.poll_input(&bindings, false, pad_with(0), |_| false);
-
-        // Multi-button toggle chord containing X suppresses single-button ResetSlider (X)
-        bindings.toggle_overlay = pad_mask::LEFT_SHOULDER | pad_mask::BTN_X;
+        // Multi-button toggle chord containing Y suppresses single-button Reset (Y)
+        bindings.toggle_overlay = pad_mask::LEFT_SHOULDER | pad_mask::BTN_Y;
         let evs = nav.poll_input(
             &bindings,
             true,
-            pad_with((pad_mask::LEFT_SHOULDER | pad_mask::BTN_X) as u16),
+            pad_with((pad_mask::LEFT_SHOULDER | pad_mask::BTN_Y) as u16),
             |_| false,
         );
         assert!(matches!(evs.as_slice(), [ControllerEvent::ToggleOverlay]));

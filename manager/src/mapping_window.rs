@@ -15,8 +15,7 @@ pub const MAP_ROWS: &[(PadAction, &str)] = &[
     (PadAction::JumpPlus, "Jump +  (5% / 10 nits / Size)"),
     (PadAction::SelectButton, "Select / Confirm"),
     (PadAction::CloseOverlay, "Back / Close"),
-    (PadAction::ResetSlider, "Reset Sliders (0%)"),
-    (PadAction::ResetPosition, "Reset Pos / HDR / Size"),
+    (PadAction::Reset, "Reset / Undo"),
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -33,8 +32,8 @@ pub struct MappingState {
     captured_keys_mods: u32,
     hint_text: String,
     hint_color: Rgb,
-    pub hover_id: i32, // -1 none, 0..12 bind (0=ToggleKey), 100..112 clear (100=ToggleKey clear), 200 reset, 300 TogglePad bind, 301 TogglePad clear
-    focus_id: i32,     // -1 none, 0..12 bind, 100..112 clear, 200 reset, 300 TogglePad bind, 301 TogglePad clear
+    pub hover_id: i32, // -1 none, 0..11 bind (0=ToggleKey), 100..111 clear (100=ToggleKey clear), 200 reset, 300 TogglePad bind, 301 TogglePad clear
+    focus_id: i32,     // -1 none, 0..11 bind, 100..111 clear, 200 reset, 300 TogglePad bind, 301 TogglePad clear
     focused_by_mouse: bool,
     ignore_capture_until_release: bool,
     pub scroll_offset: i32,

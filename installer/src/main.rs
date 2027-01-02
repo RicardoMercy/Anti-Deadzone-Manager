@@ -1678,16 +1678,20 @@ mod tests {
         let raw = decompress_payload().expect("LZMS decompression must succeed");
         let parts = slice_payload(&raw);
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let pick = |repo_rel: &str, scratch_rel: &str| {
+            let p = root.join(repo_rel);
+            if p.is_file() { p } else { root.join(scratch_rel) }
+        };
         let expected_paths = [
-            root.join("../antideadzone-rust/target/release/Anti-Deadzone-Manager.exe"),
-            root.join("../antideadzone-app/dlls/AntiDeadzone.x64.dll"),
-            root.join("../antideadzone-app/dlls/AntiDeadzone.x86.dll"),
-            root.join("../antideadzone-app/dlls/AntiDeadzone.WGI.x64.dll"),
-            root.join("../antideadzone-app/dlls/AntiDeadzone.WGI.x86.dll"),
-            root.join("../antideadzone-app/dlls/AntiDeadzone.DInput8.x64.dll"),
-            root.join("../antideadzone-app/dlls/AntiDeadzone.DInput8.x86.dll"),
-            root.join("../antideadzone-app/dlls/AntiDeadzone.XInput910.x64.dll"),
-            root.join("../antideadzone-app/dlls/AntiDeadzone.XInput910.x86.dll"),
+            pick("../manager/target/release/Anti-Deadzone-Manager.exe", "../antideadzone-rust/target/release/Anti-Deadzone-Manager.exe"),
+            pick("../dlls/AntiDeadzone.x64.dll", "../antideadzone-app/dlls/AntiDeadzone.x64.dll"),
+            pick("../dlls/AntiDeadzone.x86.dll", "../antideadzone-app/dlls/AntiDeadzone.x86.dll"),
+            pick("../dlls/AntiDeadzone.WGI.x64.dll", "../antideadzone-app/dlls/AntiDeadzone.WGI.x64.dll"),
+            pick("../dlls/AntiDeadzone.WGI.x86.dll", "../antideadzone-app/dlls/AntiDeadzone.WGI.x86.dll"),
+            pick("../dlls/AntiDeadzone.DInput8.x64.dll", "../antideadzone-app/dlls/AntiDeadzone.DInput8.x64.dll"),
+            pick("../dlls/AntiDeadzone.DInput8.x86.dll", "../antideadzone-app/dlls/AntiDeadzone.DInput8.x86.dll"),
+            pick("../dlls/AntiDeadzone.XInput910.x64.dll", "../antideadzone-app/dlls/AntiDeadzone.XInput910.x64.dll"),
+            pick("../dlls/AntiDeadzone.XInput910.x86.dll", "../antideadzone-app/dlls/AntiDeadzone.XInput910.x86.dll"),
         ];
         for (i, path) in expected_paths.iter().enumerate() {
             let disk = fs::read(path).expect("source binary must exist");

@@ -151,8 +151,7 @@ pub enum PadAction {
     JumpPlus,
     SelectButton,
     CloseOverlay,
-    ResetSlider,
-    ResetPosition,
+    Reset,
 }
 
 impl PadAction {
@@ -173,8 +172,7 @@ impl PadAction {
         PadAction::JumpPlus,
         PadAction::SelectButton,
         PadAction::CloseOverlay,
-        PadAction::ResetSlider,
-        PadAction::ResetPosition,
+        PadAction::Reset,
     ];
 }
 
@@ -205,10 +203,8 @@ pub struct ControllerBindings {
     pub select_button: u32,
     #[serde(default = "default_close")]
     pub close_overlay: u32,
-    #[serde(default = "default_reset_slider")]
-    pub reset_slider: u32,
-    #[serde(default = "default_reset_pos")]
-    pub reset_position: u32,
+    #[serde(rename = "ResetPosition", alias = "Reset", default = "default_reset")]
+    pub reset: u32,
     /// Optional single keyboard VK bindings (`(mods << 16) | vk`, mods: 1=Ctrl, 2=Alt, 4=Shift).
     #[serde(default)]
     pub key_binds: std::collections::HashMap<String, u32>,
@@ -216,7 +212,7 @@ pub struct ControllerBindings {
     #[serde(default)]
     pub key_chords: std::collections::HashMap<String, Vec<u32>>,
     #[serde(skip)]
-    chord_cache: [SmallChord; 13],
+    chord_cache: [SmallChord; 12],
     #[serde(skip)]
     chord_cache_valid: bool,
 }
@@ -256,10 +252,7 @@ fn default_select() -> u32 {
 fn default_close() -> u32 {
     pad_mask::BTN_B
 }
-fn default_reset_slider() -> u32 {
-    pad_mask::BTN_X
-}
-fn default_reset_pos() -> u32 {
+fn default_reset() -> u32 {
     pad_mask::BTN_Y
 }
 
@@ -280,11 +273,10 @@ impl Default for ControllerBindings {
             jump_plus: default_jump_p(),
             select_button: default_select(),
             close_overlay: default_close(),
-            reset_slider: default_reset_slider(),
-            reset_position: default_reset_pos(),
+            reset: default_reset(),
             key_binds,
             key_chords: std::collections::HashMap::new(),
-            chord_cache: [SmallChord::default(); 13],
+            chord_cache: [SmallChord::default(); 12],
             chord_cache_valid: false,
         };
         out.rebuild_chord_cache();
@@ -310,8 +302,7 @@ impl ControllerBindings {
             PadAction::JumpPlus => self.jump_plus,
             PadAction::SelectButton => self.select_button,
             PadAction::CloseOverlay => self.close_overlay,
-            PadAction::ResetSlider => self.reset_slider,
-            PadAction::ResetPosition => self.reset_position,
+            PadAction::Reset => self.reset,
         }
     }
 
@@ -328,8 +319,7 @@ impl ControllerBindings {
             PadAction::JumpPlus => self.jump_plus = mask,
             PadAction::SelectButton => self.select_button = mask,
             PadAction::CloseOverlay => self.close_overlay = mask,
-            PadAction::ResetSlider => self.reset_slider = mask,
-            PadAction::ResetPosition => self.reset_position = mask,
+            PadAction::Reset => self.reset = mask,
         }
     }
 
@@ -346,8 +336,7 @@ impl ControllerBindings {
             PadAction::JumpPlus => "JumpPlus",
             PadAction::SelectButton => "SelectButton",
             PadAction::CloseOverlay => "CloseOverlay",
-            PadAction::ResetSlider => "ResetSlider",
-            PadAction::ResetPosition => "ResetPosition",
+            PadAction::Reset => "ResetPosition",
         }
     }
 
@@ -382,7 +371,7 @@ impl ControllerBindings {
     }
 
     pub fn rebuild_chord_cache(&mut self) {
-        let mut cache = [SmallChord::default(); 13];
+        let mut cache = [SmallChord::default(); 12];
         if !self.key_chords.is_empty() || !self.key_binds.is_empty() {
             for &a in PadAction::ALL {
                 cache[a as usize] = self.lookup_key_chord_uncached(a);
@@ -574,8 +563,7 @@ mod tests {
         assert_eq!(d.toggle_overlay, 0);
         assert_eq!(d.format_action(PadAction::SelectButton), "A");
         assert_eq!(d.format_action(PadAction::CloseOverlay), "B");
-        assert_eq!(d.format_action(PadAction::ResetSlider), "X");
-        assert_eq!(d.format_action(PadAction::ResetPosition), "Y");
+        assert_eq!(d.format_action(PadAction::Reset), "Y");
         d.set_key_chord(PadAction::ToggleOverlay, vec![0x75, 0x76]);
         assert_eq!(d.format_toggle_key(), "F6 + F7");
         assert_eq!(d.format_toggle_pad(), "Unbound");
@@ -607,22 +595,27 @@ mod tests {
   "KeyChords": {}
 }"#;
         let b: ControllerBindings = serde_json::from_str(legacy).unwrap();
-        assert_eq!(b.reset_slider, pad_mask::BTN_X);
-        assert_eq!(b.format_action(PadAction::ResetSlider), "X");
-        assert_eq!(b.reset_position, pad_mask::BTN_Y);
-        assert_eq!(b.format_action(PadAction::ResetPosition), "Y");
+        assert_eq!(b.reset, pad_mask::BTN_Y);
+        assert_eq!(b.format_action(PadAction::Reset), "Y");
+
+        let with_both = legacy.replace(
+            "\"CloseOverlay\": 8192,",
+            "\"CloseOverlay\": 8192,\n  \"ResetSlider\": 16384,\n  \"ResetPosition\": 32768,",
+        );
+        let b_both: ControllerBindings = serde_json::from_str(&with_both).unwrap();
+        assert_eq!(b_both.reset, pad_mask::BTN_Y);
+        assert_eq!(b_both.format_action(PadAction::Reset), "Y");
 
         let cleared = legacy.replace(
             "\"CloseOverlay\": 8192,",
-            "\"CloseOverlay\": 8192,\n  \"ResetSlider\": 0,\n  \"ResetPosition\": 0,",
+            "\"CloseOverlay\": 8192,\n  \"ResetPosition\": 0,",
         );
         let b2: ControllerBindings = serde_json::from_str(&cleared).unwrap();
-        assert_eq!(b2.format_action(PadAction::ResetSlider), "Unbound");
-        assert_eq!(b2.format_action(PadAction::ResetPosition), "Unbound");
+        assert_eq!(b2.format_action(PadAction::Reset), "Unbound");
 
         let mut b3 = b2;
-        b3.set_key(PadAction::ResetSlider, 0x08);
-        assert_eq!(b3.format_action(PadAction::ResetSlider), "Backspace");
+        b3.set_key(PadAction::Reset, 0x08);
+        assert_eq!(b3.format_action(PadAction::Reset), "Backspace");
     }
 
     #[test]
@@ -633,17 +626,17 @@ mod tests {
             b.get_key_chord_small(PadAction::ToggleOverlay).as_slice(),
             &[DEFAULT_TOGGLE_KEY]
         );
-        assert!(b.get_key_chord_small(PadAction::ResetSlider).is_empty());
+        assert!(b.get_key_chord_small(PadAction::Reset).is_empty());
 
         b.set_key_chord(PadAction::ToggleOverlay, vec![0x75, 0x76]);
         assert_eq!(
             b.get_key_chord_small(PadAction::ToggleOverlay).as_slice(),
             &[0x75, 0x76]
         );
-        b.set_key(PadAction::ResetSlider, 0x20);
-        assert_eq!(b.get_key_chord_small(PadAction::ResetSlider).as_slice(), &[0x20]);
-        b.set_key(PadAction::ResetSlider, 0);
-        assert!(b.get_key_chord_small(PadAction::ResetSlider).is_empty());
+        b.set_key(PadAction::Reset, 0x20);
+        assert_eq!(b.get_key_chord_small(PadAction::Reset).as_slice(), &[0x20]);
+        b.set_key(PadAction::Reset, 0);
+        assert!(b.get_key_chord_small(PadAction::Reset).is_empty());
 
         let json = serde_json::to_string(&b).unwrap();
         let mut de: ControllerBindings = serde_json::from_str(&json).unwrap();
@@ -671,8 +664,8 @@ mod tests {
         let d = ControllerBindings::default();
         assert_eq!(d.format_action_styled(PadAction::SelectButton, PadStyle::PlayStation5), "✕");
         assert_eq!(d.format_action_styled(PadAction::CloseOverlay, PadStyle::PlayStation5), "○");
-        assert_eq!(d.format_action_styled(PadAction::ResetSlider, PadStyle::PlayStation5), "☐");
-        assert_eq!(d.format_action_styled(PadAction::ResetPosition, PadStyle::PlayStation5), "△");
+        assert_eq!(d.format_action_styled(PadAction::Reset, PadStyle::PlayStation4), "△");
+        assert_eq!(d.format_action_styled(PadAction::Reset, PadStyle::PlayStation5), "△");
         assert_eq!(d.format_action_styled(PadAction::JumpMinus, PadStyle::PlayStation5), "L1");
         assert_eq!(d.format_action_styled(PadAction::JumpPlus, PadStyle::PlayStation5), "R1");
         assert_eq!(d.format_action_styled(PadAction::FineMinus, PadStyle::PlayStation5), "L2");

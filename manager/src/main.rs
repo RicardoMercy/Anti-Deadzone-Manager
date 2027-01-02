@@ -5741,9 +5741,8 @@ unsafe extern "system" fn main_wnd_proc(
                         let on_mapping = main_focused && app.active_page == ActivePage::Mapping;
                         let on_hidden = main_focused && app.active_page == ActivePage::HiddenRhi;
                         let on_games = main_focused && app.active_page == ActivePage::Games;
-                        if main_focused {
-                            app.controller.is_on_slider = false;
-                        }
+                        app.controller.is_on_slider =
+                            app.overlay.visible && (0..4).contains(&app.overlay.focus_index);
                         app.controller.is_on_hdr_btn =
                             app.overlay.visible && app.overlay.focus_index == 6;
                         app.controller.is_on_resize_btn =
@@ -5927,14 +5926,8 @@ unsafe extern "system" fn main_wnd_proc(
                                 }
                                 ControllerEvent::ResetPressed => {
                                     if app.overlay.visible && !app.overlay.is_inline_editing() {
-                                        let a = app.overlay.reset_focused();
-                                        app.handle_overlay_actions(vec![a]);
-                                    }
-                                }
-                                ControllerEvent::ResetPositionPressed => {
-                                    if app.overlay.visible && !app.overlay.is_inline_editing() {
                                         let gh = app.last_game_hwnd;
-                                        let a = app.overlay.reset_pos_or_hdr(gh);
+                                        let a = app.overlay.reset_focused(gh);
                                         app.handle_overlay_actions(vec![a]);
                                     }
                                 }

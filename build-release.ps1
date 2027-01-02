@@ -13,8 +13,9 @@ if ($priorFlags) {
 } else {
     $flags += @('-C', 'target-feature=+crt-static')
 }
+$cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } elseif ($env:USERPROFILE) { Join-Path $env:USERPROFILE '.cargo' } else { '' }
 if ($env:USERPROFILE) { $flags += "--remap-path-prefix=$env:USERPROFILE=/user" }
-if ($env:CARGO_HOME) { $flags += "--remap-path-prefix=$env:CARGO_HOME=/cargo" }
+if ($cargoHome) { $flags += "--remap-path-prefix=$cargoHome=/cargo" }
 $flags += "--remap-path-prefix=$root=/src"
 try {
     $env:CARGO_ENCODED_RUSTFLAGS = $flags -join [char]31

@@ -12,7 +12,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC,
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rgb {
     pub a: u8,
     pub r: u8,
@@ -95,6 +95,25 @@ pub enum IconKind {
     EyeOff,
     Sort,
     Keyboard,
+    ShapeCircle,
+    ShapeCross,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PromptGlyph {
+    DpadVert,
+    DpadHoriz,
+    DpadDown,
+    DpadAll,
+    FaceA(crate::bindings::PadStyle),
+    FaceB(crate::bindings::PadStyle),
+    FaceX(crate::bindings::PadStyle),
+    FaceY(crate::bindings::PadStyle),
+    BumperLeft(crate::bindings::PadStyle),
+    BumperRight(crate::bindings::PadStyle),
+    TriggerLeft(crate::bindings::PadStyle),
+    TriggerRight(crate::bindings::PadStyle),
+    Pill(String),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -110,6 +129,13 @@ struct GdiplusStartupInput {
     debug_event_callback: *mut c_void,
     suppress_background_thread: i32,
     suppress_external_codecs: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PointF {
+    x: f32,
+    y: f32,
 }
 
 #[repr(C)]
@@ -165,6 +191,7 @@ extern "system" {
     fn GdipScaleWorldTransform(graphics: *mut GpGraphics, sx: f32, sy: f32, order: i32) -> i32;
     fn GdipSetClipRect(graphics: *mut GpGraphics, x: f32, y: f32, w: f32, h: f32, mode: i32) -> i32;
     fn GdipResetClip(graphics: *mut GpGraphics) -> i32;
+    fn GdipGetDpiY(graphics: *mut GpGraphics, dpi: *mut f32) -> i32;
 
     fn GdipCreateSolidFill(color: u32, brush: *mut *mut GpBrush) -> i32;
     fn GdipDeleteBrush(brush: *mut GpBrush) -> i32;
@@ -190,6 +217,23 @@ extern "system" {
         y4: f32,
     ) -> i32;
     fn GdipAddPathRectangle(path: *mut GpPath, x: f32, y: f32, w: f32, h: f32) -> i32;
+    fn GdipAddPathPolygon(path: *mut GpPath, points: *const PointF, count: i32) -> i32;
+    fn GdipAddPathString(
+        path: *mut GpPath,
+        string: *const u16,
+        len: i32,
+        fam: *const GpFontFamily,
+        style: i32,
+        em_size: f32,
+        layout_rect: *const RectF,
+        fmt: *const GpStringFormat,
+    ) -> i32;
+    fn GdipGetPathWorldBounds(
+        path: *mut GpPath,
+        bounds: *mut RectF,
+        matrix: *const c_void,
+        pen: *const GpPen,
+    ) -> i32;
     fn GdipClosePathFigure(path: *mut GpPath) -> i32;
     fn GdipFillPath(graphics: *mut GpGraphics, brush: *mut GpBrush, path: *mut GpPath) -> i32;
     fn GdipDrawPath(graphics: *mut GpGraphics, pen: *mut GpPen, path: *mut GpPath) -> i32;
@@ -268,6 +312,7 @@ impl GdiplusGuard {
 struct GdipResourceCache {
     font_family: *mut GpFontFamily,
     fonts: Option<HashMap<(u32, bool), *mut GpFont>>,
+    badge_paths: Option<HashMap<(String, u32), (*mut GpPath, RectF)>>,
     formats: [*mut GpStringFormat; 6],
     measure_fmt: *mut GpStringFormat,
     logo_bmp: *mut c_void,
@@ -278,6 +323,7 @@ impl GdipResourceCache {
         Self {
             font_family: std::ptr::null_mut(),
             fonts: None,
+            badge_paths: None,
             formats: [std::ptr::null_mut(); 6],
             measure_fmt: std::ptr::null_mut(),
             logo_bmp: std::ptr::null_mut(),
@@ -364,6 +410,57 @@ impl GdipResourceCache {
         }
     }
 
+    unsafe fn get_badge_path(&mut self, text: &str, em_px: f32) -> Option<(*mut GpPath, RectF)> {
+        let em_key = (em_px * 100.0).round() as u32;
+        if let Some(map) = self.badge_paths.as_ref() {
+            if let Some((_, &entry)) = map.iter().find(|((s, k), _)| s == text && *k == em_key) {
+                return Some(entry);
+            }
+        }
+        let fam = self.ensure_family();
+        let fmt = self.get_measure_format();
+        if fam.is_null() || fmt.is_null() {
+            return None;
+        }
+        let mut path: *mut GpPath = std::ptr::null_mut();
+        if GdipCreatePath(FILL_MODE_ALTERNATE, &mut path) != 0 || path.is_null() {
+            return None;
+        }
+        let wtext = to_wide(text);
+        let len = (wtext.len() - 1) as i32;
+        let origin = RectF::new(0.0, 0.0, 0.0, 0.0);
+        let added = GdipAddPathString(
+            path,
+            wtext.as_ptr(),
+            len,
+            fam,
+            1, // Bold
+            em_px,
+            &origin,
+            fmt,
+        );
+        let mut bounds = RectF::new(0.0, 0.0, 0.0, 0.0);
+        if added == 0
+            && GdipGetPathWorldBounds(path, &mut bounds, std::ptr::null(), std::ptr::null()) == 0
+            && bounds.w > 0.0
+            && bounds.h > 0.0
+        {
+            let map = self.badge_paths.get_or_insert_with(HashMap::new);
+            if map.len() >= 64 {
+                for (_, (old_p, _)) in map.drain() {
+                    if !old_p.is_null() {
+                        GdipDeletePath(old_p);
+                    }
+                }
+            }
+            map.insert((text.to_string(), em_key), (path, bounds));
+            Some((path, bounds))
+        } else {
+            GdipDeletePath(path);
+            None
+        }
+    }
+
     unsafe fn get_logo_bmp(&mut self, px: &'static [u8], sz: i32) -> *mut c_void {
         if !self.logo_bmp.is_null() {
             return self.logo_bmp;
@@ -393,6 +490,13 @@ impl GdipResourceCache {
             if !slot.is_null() {
                 GdipDeleteStringFormat(*slot);
                 *slot = std::ptr::null_mut();
+            }
+        }
+        if let Some(map) = self.badge_paths.take() {
+            for (_, (p, _)) in map {
+                if !p.is_null() {
+                    GdipDeletePath(p);
+                }
             }
         }
         if let Some(map) = self.fonts.take() {
@@ -897,6 +1001,30 @@ impl Canvas {
                     GdipDrawLine(self.g, pen, 2.5, -1.2, 3.5, -1.2);
                     GdipDrawLine(self.g, pen, -2.6, 1.3, 2.6, 1.3);
                 }
+                IconKind::ShapeCircle => {
+                    // Hollow radial circle + crisp center dot
+                    GdipDrawEllipse(self.g, pen, -4.6, -4.6, 9.2, 9.2);
+                    let mut br: *mut GpBrush = std::ptr::null_mut();
+                    GdipCreateSolidFill(color.to_gp(), &mut br);
+                    GdipFillEllipse(self.g, br, -0.9, -0.9, 1.8, 1.8);
+                    GdipDeleteBrush(br);
+                }
+                IconKind::ShapeCross => {
+                    // Rounded square frame + centered axial '+' cross
+                    let (l, t, w, h, rad) = (-4.6f32, -4.6f32, 9.2f32, 9.2f32, 1.4f32);
+                    let d = rad * 2.0;
+                    let mut gp: *mut GpPath = std::ptr::null_mut();
+                    GdipCreatePath(FILL_MODE_ALTERNATE, &mut gp);
+                    GdipAddPathArc(gp, l, t, d, d, 180.0, 90.0);
+                    GdipAddPathArc(gp, l + w - d, t, d, d, 270.0, 90.0);
+                    GdipAddPathArc(gp, l + w - d, t + h - d, d, d, 0.0, 90.0);
+                    GdipAddPathArc(gp, l, t + h - d, d, d, 90.0, 90.0);
+                    GdipClosePathFigure(gp);
+                    GdipDrawPath(self.g, pen, gp);
+                    GdipDeletePath(gp);
+                    GdipDrawLine(self.g, pen, -2.5, 0.0, 2.5, 0.0);
+                    GdipDrawLine(self.g, pen, 0.0, -2.5, 0.0, 2.5);
+                }
                 IconKind::None => {}
             }
 
@@ -1143,6 +1271,331 @@ impl Canvas {
             );
         }
     }
+
+    /// Draws bold badge text centered mathematically inside `r` by converting the glyphs
+    /// to a cached vector path, measuring exact ink bounds, and filling at the exact geometric center.
+    /// Avoids GDI+ ClearType grid-fitting shifts, font side-bearings, and descender padding.
+    pub fn draw_badge_text(&self, text: &str, r: RectF, pt_size: f32, color: Rgb) {
+        if text.is_empty() {
+            return;
+        }
+        GDIP_CACHE.with(|cell| {
+            let mut cache = cell.borrow_mut();
+            unsafe {
+                let mut dpi_y = 96.0f32;
+                if GdipGetDpiY(self.g, &mut dpi_y) != 0 || dpi_y <= 0.0 {
+                    dpi_y = 96.0;
+                }
+                let em_px = pt_size * dpi_y / 72.0;
+                let Some((path, bounds)) = cache.get_badge_path(text, em_px) else {
+                    return;
+                };
+                let dx = (r.x + r.w * 0.5) - (bounds.x + bounds.w * 0.5);
+                let dy = (r.y + r.h * 0.5) - (bounds.y + bounds.h * 0.5);
+                let mut br: *mut GpBrush = std::ptr::null_mut();
+                if GdipCreateSolidFill(color.to_gp(), &mut br) == 0 && !br.is_null() {
+                    let mut state: u32 = 0;
+                    GdipSaveGraphics(self.g, &mut state);
+                    GdipTranslateWorldTransform(self.g, dx, dy, 0);
+                    GdipFillPath(self.g, br, path);
+                    GdipRestoreGraphics(self.g, state);
+                    GdipDeleteBrush(br);
+                }
+            }
+        });
+    }
+
+    pub fn measure_prompt_glyph(&self, g: &PromptGlyph, scale: f32, text_pt: f32) -> f32 {
+        match g {
+            PromptGlyph::DpadVert
+            | PromptGlyph::DpadHoriz
+            | PromptGlyph::DpadDown
+            | PromptGlyph::DpadAll => (17.0 * scale).round(),
+            PromptGlyph::FaceA(_)
+            | PromptGlyph::FaceB(_)
+            | PromptGlyph::FaceX(_)
+            | PromptGlyph::FaceY(_) => (18.0 * scale).round(),
+            PromptGlyph::BumperLeft(_) | PromptGlyph::BumperRight(_) => (25.0 * scale).round(),
+            PromptGlyph::TriggerLeft(_) | PromptGlyph::TriggerRight(_) => (24.0 * scale).round(),
+            PromptGlyph::Pill(txt) => {
+                let tw = self.measure_text_width(txt, text_pt * 0.88, true);
+                (tw + 11.0 * scale).max(20.0 * scale).round()
+            }
+        }
+    }
+
+    /// Draws a compact, monochrome dark-slate controller prompt badge centered vertically at `cy`
+    /// starting at `x`, and returns the width drawn.
+    pub fn draw_prompt_glyph(&self, g: &PromptGlyph, x: f32, cy: f32, scale: f32, text_pt: f32) -> f32 {
+        let w = self.measure_prompt_glyph(g, scale, text_pt);
+        let fill = theme::PRIMARY_BTN_BG;
+        let rim = theme::PRIMARY_BTN_BORDER;
+        let fg = theme::PRIMARY_BTN_FG;
+
+        match g {
+            PromptGlyph::DpadVert
+            | PromptGlyph::DpadHoriz
+            | PromptGlyph::DpadDown
+            | PromptGlyph::DpadAll => {
+                let sz = w;
+                let arm_w = (5.5 * scale).round().max(4.0);
+                let arm_len = (5.5 * scale).round().max(4.0);
+                let rad = (1.4 * scale).max(1.0);
+                let base_fill = Rgb::rgb(52, 58, 72);
+                let base_bd = Rgb::rgb(76, 83, 100);
+                let lit = theme::TEXT;
+
+                let vert = RectF::new(x + (sz - arm_w) * 0.5, cy - sz * 0.5, arm_w, sz);
+                let horiz = RectF::new(x, cy - arm_w * 0.5, sz, arm_w);
+                self.fill_round_rect(vert, rad, base_fill);
+                self.fill_round_rect(horiz, rad, base_fill);
+                self.draw_round_rect(vert, rad, base_bd, 0.9);
+                self.draw_round_rect(horiz, rad, base_bd, 0.9);
+                self.fill_rect(
+                    RectF::new(vert.x + 0.8, horiz.y + 0.8, vert.w - 1.6, horiz.h - 1.6),
+                    base_fill,
+                );
+
+                let (up, dn, lt, rt) = match g {
+                    PromptGlyph::DpadVert => (true, true, false, false),
+                    PromptGlyph::DpadHoriz => (false, false, true, true),
+                    PromptGlyph::DpadDown => (false, true, false, false),
+                    PromptGlyph::DpadAll => (true, true, true, true),
+                    _ => (false, false, false, false),
+                };
+                if up {
+                    self.fill_round_rect(RectF::new(vert.x, vert.y, vert.w, arm_len), rad, lit);
+                }
+                if dn {
+                    self.fill_round_rect(
+                        RectF::new(vert.x, vert.y + vert.h - arm_len, vert.w, arm_len),
+                        rad,
+                        lit,
+                    );
+                }
+                if lt {
+                    self.fill_round_rect(RectF::new(horiz.x, horiz.y, arm_len, horiz.h), rad, lit);
+                }
+                if rt {
+                    self.fill_round_rect(
+                        RectF::new(horiz.x + horiz.w - arm_len, horiz.y, arm_len, horiz.h),
+                        rad,
+                        lit,
+                    );
+                }
+            }
+            PromptGlyph::FaceA(style)
+            | PromptGlyph::FaceB(style)
+            | PromptGlyph::FaceX(style)
+            | PromptGlyph::FaceY(style) => {
+                let is_ps = !matches!(style, crate::bindings::PadStyle::Xbox);
+                let sz = w;
+                let r = sz * 0.5;
+                let cx = x + r;
+                self.fill_ellipse(cx, cy, r - 0.5, r - 0.5, fill);
+                self.draw_ellipse(cx, cy, r - 0.5, r - 0.5, rim, (1.1 * scale).max(1.0));
+                if is_ps {
+                    let lw = (1.3 * scale).max(1.05);
+                    match g {
+                        PromptGlyph::FaceA(_) => {
+                            let a = 3.2 * scale;
+                            self.draw_line(cx - a, cy - a, cx + a, cy + a, fg, lw);
+                            self.draw_line(cx + a, cy - a, cx - a, cy + a, fg, lw);
+                        }
+                        PromptGlyph::FaceB(_) => {
+                            let rr = 3.6 * scale;
+                            self.draw_ellipse(cx, cy, rr, rr, fg, lw);
+                        }
+                        PromptGlyph::FaceX(_) => {
+                            let a = 3.2 * scale;
+                            self.draw_round_rect(
+                                RectF::new(cx - a, cy - a, a * 2.0, a * 2.0),
+                                0.7 * scale,
+                                fg,
+                                lw,
+                            );
+                        }
+                        _ => {
+                            let tri_r = 4.05 * scale;
+                            let pts = [
+                                PointF { x: cx, y: cy - tri_r },
+                                PointF {
+                                    x: cx - tri_r * 0.8660254,
+                                    y: cy + tri_r * 0.5,
+                                },
+                                PointF {
+                                    x: cx + tri_r * 0.8660254,
+                                    y: cy + tri_r * 0.5,
+                                },
+                            ];
+                            unsafe {
+                                let mut gp: *mut GpPath = std::ptr::null_mut();
+                                if GdipCreatePath(FILL_MODE_ALTERNATE, &mut gp) == 0
+                                    && !gp.is_null()
+                                {
+                                    GdipAddPathPolygon(gp, pts.as_ptr(), 3);
+                                    GdipClosePathFigure(gp);
+                                    let mut pen: *mut GpPen = std::ptr::null_mut();
+                                    if GdipCreatePen1(fg.to_gp(), lw, UNIT_PIXEL, &mut pen) == 0
+                                        && !pen.is_null()
+                                    {
+                                        GdipSetPenLineJoin(pen, LINE_JOIN_ROUND);
+                                        GdipDrawPath(self.g, pen, gp);
+                                        GdipDeletePen(pen);
+                                    }
+                                    GdipDeletePath(gp);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let lbl = match g {
+                        PromptGlyph::FaceA(_) => "A",
+                        PromptGlyph::FaceB(_) => "B",
+                        PromptGlyph::FaceX(_) => "X",
+                        _ => "Y",
+                    };
+                    self.draw_badge_text(
+                        lbl,
+                        RectF::new(x, cy - r, sz, sz),
+                        text_pt * 0.92,
+                        fg,
+                    );
+                }
+            }
+            PromptGlyph::BumperLeft(style) | PromptGlyph::BumperRight(style) => {
+                let is_left = matches!(g, PromptGlyph::BumperLeft(_));
+                let is_ps = !matches!(style, crate::bindings::PadStyle::Xbox);
+                let h = (16.0 * scale).round();
+                let top = cy - h * 0.5;
+                let r_outer = (8.0 * scale).min(h * 0.5);
+                let r_inner = (3.0 * scale).max(2.0);
+                let r_bot = (2.8 * scale).max(2.0);
+                let (tl, tr) = if is_left {
+                    (r_outer, r_inner)
+                } else {
+                    (r_inner, r_outer)
+                };
+                self.draw_custom_round_rect(
+                    RectF::new(x, top, w, h),
+                    tl,
+                    tr,
+                    r_bot,
+                    r_bot,
+                    fill,
+                    rim,
+                );
+                let lbl = match (is_left, is_ps) {
+                    (true, true) => "L1",
+                    (false, true) => "R1",
+                    (true, false) => "LB",
+                    (false, false) => "RB",
+                };
+                let nudge = if is_left { 0.4 * scale } else { -0.4 * scale };
+                self.draw_badge_text(
+                    lbl,
+                    RectF::new(x + nudge, top, w, h),
+                    text_pt * 0.84,
+                    fg,
+                );
+            }
+            PromptGlyph::TriggerLeft(style) | PromptGlyph::TriggerRight(style) => {
+                let is_left = matches!(g, PromptGlyph::TriggerLeft(_));
+                let is_ps = !matches!(style, crate::bindings::PadStyle::Xbox);
+                let h = (17.0 * scale).round();
+                let top = cy - h * 0.5;
+                let slant = 2.6 * scale;
+                let r_sm = 2.8 * scale;
+                let r_lg = 5.0 * scale;
+                unsafe {
+                    let mut gp: *mut GpPath = std::ptr::null_mut();
+                    GdipCreatePath(FILL_MODE_ALTERNATE, &mut gp);
+                    if is_left {
+                        GdipAddPathArc(gp, x + slant, top, r_lg * 2.0, r_lg * 2.0, 180.0, 90.0);
+                        GdipAddPathArc(gp, x + w - r_sm * 2.0, top, r_sm * 2.0, r_sm * 2.0, 270.0, 90.0);
+                        GdipAddPathArc(gp, x + w - r_sm * 2.0, top + h - r_sm * 2.0, r_sm * 2.0, r_sm * 2.0, 0.0, 90.0);
+                        GdipAddPathArc(gp, x, top + h - r_sm * 2.0, r_sm * 2.0, r_sm * 2.0, 90.0, 90.0);
+                    } else {
+                        GdipAddPathArc(gp, x, top, r_sm * 2.0, r_sm * 2.0, 180.0, 90.0);
+                        GdipAddPathArc(gp, x + w - slant - r_lg * 2.0, top, r_lg * 2.0, r_lg * 2.0, 270.0, 90.0);
+                        GdipAddPathArc(gp, x + w - r_sm * 2.0, top + h - r_sm * 2.0, r_sm * 2.0, r_sm * 2.0, 0.0, 90.0);
+                        GdipAddPathArc(gp, x, top + h - r_sm * 2.0, r_sm * 2.0, r_sm * 2.0, 90.0, 90.0);
+                    }
+                    GdipClosePathFigure(gp);
+                    let mut br: *mut GpBrush = std::ptr::null_mut();
+                    GdipCreateSolidFill(Rgb::rgb(34, 38, 48).to_gp(), &mut br);
+                    GdipFillPath(self.g, br, gp);
+                    GdipDeleteBrush(br);
+                    let mut pen: *mut GpPen = std::ptr::null_mut();
+                    GdipCreatePen1(rim.to_gp(), 1.0, UNIT_PIXEL, &mut pen);
+                    GdipDrawPath(self.g, pen, gp);
+                    GdipDeletePen(pen);
+                    GdipDeletePath(gp);
+                }
+                let lbl = match (is_left, is_ps) {
+                    (true, true) => "L2",
+                    (false, true) => "R2",
+                    (true, false) => "LT",
+                    (false, false) => "RT",
+                };
+                let nudge = if is_left { slant * 0.25 } else { -slant * 0.25 };
+                self.draw_badge_text(
+                    lbl,
+                    RectF::new(x + nudge, top, w, h),
+                    text_pt * 0.84,
+                    fg,
+                );
+            }
+            PromptGlyph::Pill(txt) => {
+                let h = (17.0 * scale).round();
+                let top = cy - h * 0.5;
+                let r = RectF::new(x, top, w, h);
+                self.fill_round_rect(r, 4.2 * scale, theme::ELEVATED);
+                self.draw_round_rect(r, 4.2 * scale, rim, 1.0);
+                self.draw_badge_text(
+                    txt,
+                    r,
+                    text_pt * 0.84,
+                    fg,
+                );
+            }
+        }
+        w
+    }
+
+    fn draw_custom_round_rect(
+        &self,
+        r: RectF,
+        tl: f32,
+        tr: f32,
+        br_rad: f32,
+        bl: f32,
+        fill: Rgb,
+        border: Rgb,
+    ) {
+        unsafe {
+            let mut gp: *mut GpPath = std::ptr::null_mut();
+            GdipCreatePath(FILL_MODE_ALTERNATE, &mut gp);
+            let dtl = (tl * 2.0).min(r.w).min(r.h).max(1.0);
+            let dtr = (tr * 2.0).min(r.w).min(r.h).max(1.0);
+            let dbr = (br_rad * 2.0).min(r.w).min(r.h).max(1.0);
+            let dbl = (bl * 2.0).min(r.w).min(r.h).max(1.0);
+            GdipAddPathArc(gp, r.x, r.y, dtl, dtl, 180.0, 90.0);
+            GdipAddPathArc(gp, r.x + r.w - dtr, r.y, dtr, dtr, 270.0, 90.0);
+            GdipAddPathArc(gp, r.x + r.w - dbr, r.y + r.h - dbr, dbr, dbr, 0.0, 90.0);
+            GdipAddPathArc(gp, r.x, r.y + r.h - dbl, dbl, dbl, 90.0, 90.0);
+            GdipClosePathFigure(gp);
+            let mut br: *mut GpBrush = std::ptr::null_mut();
+            GdipCreateSolidFill(fill.to_gp(), &mut br);
+            GdipFillPath(self.g, br, gp);
+            GdipDeleteBrush(br);
+            let mut pen: *mut GpPen = std::ptr::null_mut();
+            GdipCreatePen1(border.to_gp(), 1.0, UNIT_PIXEL, &mut pen);
+            GdipDrawPath(self.g, pen, gp);
+            GdipDeletePen(pen);
+            GdipDeletePath(gp);
+        }
+    }
 }
 
 impl Drop for Canvas {
@@ -1204,16 +1657,127 @@ mod tests {
             drop(slot);
             windows_sys::Win32::Graphics::Gdi::ReleaseDC(std::ptr::null_mut(), screen);
         }
-        // Verify font cache stays strictly capped at <= 64 entries across many distinct sizes.
+        // Verify font & badge path caches stay strictly capped at <= 64 entries and clear cleanly.
         GDIP_CACHE.with(|cell| {
             let mut cache = cell.borrow_mut();
             for i in 0..80 {
                 let pt = 6.0 + (i as f32) * 0.25;
                 let _ = unsafe { cache.get_font(pt, false) };
+                let _ = unsafe { cache.get_badge_path("A", 8.0 + (i as f32) * 0.25) };
             }
             let count = cache.fonts.as_ref().map_or(0, |m| m.len());
             assert!(count <= 64, "font cache exceeded cap: {count}");
+            let bcount = cache.badge_paths.as_ref().map_or(0, |m| m.len());
+            assert!(bcount <= 64, "badge_paths cache exceeded cap: {bcount}");
         });
+        clear_gdip_cache();
+        GDIP_CACHE.with(|cell| {
+            let cache = cell.borrow();
+            assert!(cache.badge_paths.is_none(), "badge_paths not cleared");
+        });
+    }
+
+    #[test]
+    fn prompt_glyphs_are_centered_across_styles_and_scales() {
+        let _gp = GdiplusGuard::init();
+        let glyphs: [(&str, PromptGlyph, f32, f32, bool, f32); 17] = [
+            ("Xbox A", PromptGlyph::FaceA(crate::bindings::PadStyle::Xbox), 0.5, 0.5, false, 0.0),
+            ("Xbox B", PromptGlyph::FaceB(crate::bindings::PadStyle::Xbox), 0.5, 0.5, false, 0.0),
+            ("Xbox X", PromptGlyph::FaceX(crate::bindings::PadStyle::Xbox), 0.5, 0.5, false, 0.0),
+            ("Xbox Y", PromptGlyph::FaceY(crate::bindings::PadStyle::Xbox), 0.5, 0.5, false, 0.0),
+            ("PS5 Cross", PromptGlyph::FaceA(crate::bindings::PadStyle::PlayStation5), 0.5, 0.5, false, 0.0),
+            ("PS5 Circle", PromptGlyph::FaceB(crate::bindings::PadStyle::PlayStation5), 0.5, 0.5, false, 0.0),
+            ("PS5 Square", PromptGlyph::FaceX(crate::bindings::PadStyle::PlayStation5), 0.5, 0.5, false, 0.0),
+            ("PS5 Triangle", PromptGlyph::FaceY(crate::bindings::PadStyle::PlayStation5), 0.5, 0.6, true, 0.0),
+            ("Xbox LB", PromptGlyph::BumperLeft(crate::bindings::PadStyle::Xbox), 0.75, 0.5, false, 0.4),
+            ("Xbox RB", PromptGlyph::BumperRight(crate::bindings::PadStyle::Xbox), 0.75, 0.5, false, -0.4),
+            ("PS5 L1", PromptGlyph::BumperLeft(crate::bindings::PadStyle::PlayStation5), 0.75, 0.5, false, 0.4),
+            ("PS5 R1", PromptGlyph::BumperRight(crate::bindings::PadStyle::PlayStation5), 0.75, 0.5, false, -0.4),
+            ("Xbox LT", PromptGlyph::TriggerLeft(crate::bindings::PadStyle::Xbox), 0.75, 0.5, false, 2.6 * 0.25),
+            ("Xbox RT", PromptGlyph::TriggerRight(crate::bindings::PadStyle::Xbox), 0.75, 0.5, false, -2.6 * 0.25),
+            ("PS5 L2", PromptGlyph::TriggerLeft(crate::bindings::PadStyle::PlayStation5), 0.75, 0.5, false, 2.6 * 0.25),
+            ("PS5 R2", PromptGlyph::TriggerRight(crate::bindings::PadStyle::PlayStation5), 0.75, 0.5, false, -2.6 * 0.25),
+            ("Pill Tab", PromptGlyph::Pill("Tab".to_string()), 0.5, 0.5, false, 0.0),
+        ];
+
+        unsafe {
+            let screen = windows_sys::Win32::Graphics::Gdi::GetDC(std::ptr::null_mut());
+            assert!(!screen.is_null());
+            let mut slot: Option<Canvas> = None;
+
+            for (scale, text_pt) in [(1.10f32, 8.8f32), (1.375f32, 11.0f32), (1.65f32, 13.2f32)] {
+                let cw = 120i32;
+                let ch = 80i32;
+                let c = Canvas::ensure_cached(&mut slot, screen, cw, ch).unwrap();
+                for (name, g, tol_x, tol_y, use_centroid, shift_mul) in &glyphs {
+                    c.clear(theme::SURFACE);
+                    let gw = c.measure_prompt_glyph(g, scale, text_pt);
+                    let x0 = ((cw as f32 - gw) * 0.5).floor();
+                    let cy = (ch as f32 * 0.5).round();
+                    let drawn_w = c.draw_prompt_glyph(g, x0, cy, scale, text_pt);
+                    assert!((drawn_w - gw).abs() < 0.01);
+
+                    let pixels = std::slice::from_raw_parts(c.bits, (cw * ch * 4) as usize);
+                    let lum_at = |px: i32, py: i32| -> f32 {
+                        let i = ((py * cw + px) * 4) as usize;
+                        0.114 * pixels[i] as f32
+                            + 0.587 * pixels[i + 1] as f32
+                            + 0.299 * pixels[i + 2] as f32
+                    };
+
+                    // Measure outer badge rim bounding box.
+                    let (mut rmin_x, mut rmax_x, mut rmin_y, mut rmax_y) = (cw, -1, ch, -1);
+                    for py in 0..ch {
+                        for px in 0..cw {
+                            if lum_at(px, py) > 52.0 {
+                                rmin_x = rmin_x.min(px);
+                                rmax_x = rmax_x.max(px);
+                                rmin_y = rmin_y.min(py);
+                                rmax_y = rmax_y.max(py);
+                            }
+                        }
+                    }
+                    assert!(rmax_x > rmin_x && rmax_y > rmin_y, "{name} @ {scale} rim not found");
+                    let rcx = (rmin_x + rmax_x) as f32 * 0.5 + *shift_mul * scale;
+                    let rcy = (rmin_y + rmax_y) as f32 * 0.5;
+
+                    // Measure inner bright glyph pixels (strictly inside the badge rim).
+                    let inset = (2.5 * scale).ceil() as i32;
+                    let (mut gmin_x, mut gmax_x, mut gmin_y, mut gmax_y) = (cw, -1, ch, -1);
+                    let (mut sum_w, mut sum_x, mut sum_y) = (0.0f32, 0.0f32, 0.0f32);
+                    for py in (rmin_y + inset)..=(rmax_y - inset) {
+                        for px in (rmin_x + inset)..=(rmax_x - inset) {
+                            let l = lum_at(px, py);
+                            if l > 110.0 {
+                                gmin_x = gmin_x.min(px);
+                                gmax_x = gmax_x.max(px);
+                                gmin_y = gmin_y.min(py);
+                                gmax_y = gmax_y.max(py);
+                                let wt = l - 50.0;
+                                sum_w += wt;
+                                sum_x += wt * px as f32;
+                                sum_y += wt * py as f32;
+                            }
+                        }
+                    }
+                    assert!(gmax_x >= gmin_x && gmax_y >= gmin_y, "{name} @ {scale} glyph not found");
+                    let (gcx, gcy) = if *use_centroid {
+                        (sum_x / sum_w, sum_y / sum_w)
+                    } else {
+                        ((gmin_x + gmax_x) as f32 * 0.5, (gmin_y + gmax_y) as f32 * 0.5)
+                    };
+                    let dx = gcx - rcx;
+                    let dy = gcy - rcy;
+                    assert!(
+                        dx.abs() <= *tol_x && dy.abs() <= *tol_y,
+                        "{name} @ scale={scale}: off-center dx={dx:.2} dy={dy:.2} (tol {tol_x},{tol_y}) rim=({rmin_x}..{rmax_x},{rmin_y}..{rmax_y}) glyph=({gmin_x}..{gmax_x},{gmin_y}..{gmax_y})"
+                    );
+                }
+            }
+
+            drop(slot);
+            windows_sys::Win32::Graphics::Gdi::ReleaseDC(std::ptr::null_mut(), screen);
+        }
         clear_gdip_cache();
     }
 }
